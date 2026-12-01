@@ -10,6 +10,7 @@
 
 #include <Eigen/Core>
 #include <Eigen/SparseQR>
+#include <Eigen/SVD>
 
 namespace SolveSpace {
 
@@ -19,12 +20,13 @@ const double System::CONVERGE_TOLERANCE = (LENGTH_EPS/(1e2));
 
 constexpr size_t LikelyPartialCountPerEq = 10;
 
-bool System::WriteJacobian(int tag) {
+bool System::WriteJacobian(Sketch *sketch, int tag) {
     // Clear all
     mat.param.clear();
     mat.eq.clear();
     mat.A.sym.setZero();
     mat.B.sym.clear();
+    mat.rowNorm.resize(0);
 
     for(Equation &e : eq) {
         if(e.tag != tag) continue;
@@ -53,7 +55,8 @@ bool System::WriteJacobian(int tag) {
     for(size_t i = 0; i < mat.eq.size(); i++) {
         Equation *e = mat.eq[i];
         // Deep-copy and simplify (fold) the current equation.
-        Expr *f = e->e->DeepCopyWithParamsAsPointers(&param, &(SK.param), /*foldConstants=*/true);
+        Expr *f = e->e->DeepCopyWithParamsAsPointers(&param, &(sketch->param),
+                                                     /*foldConstants=*/true);
 
         ParamSet paramsUsed;
         f->ParamsUsedList(&paramsUsed);
@@ -255,17 +258,25 @@ SubstitutionMap System::SolveBySubstitution() {
 int System::CalculateRank() {
     using namespace Eigen;
     if(mat.n == 0 || mat.m == 0) return 0;
-    // Column-normalize the Jacobian and use a tight pivot threshold before the
-    // rank test. Eigen's SparseQR calls a column linearly dependent below a
-    // threshold proportional to the largest column norm; our columns mix
-    // dimensionless, length and area magnitudes whose spread grows with the
-    // sketch's physical size, so at large scale a genuine pivot slips under the
-    // threshold and a non-redundant constraint is reported redundant. Scaling
-    // each column to unit norm makes the criterion unit-consistent, and a tight
-    // absolute pivot threshold still catches a true dependency (a near-zero R
-    // diagonal) without flagging a scale artifact. Rank is invariant under
-    // nonsingular column scaling, so only the numerical rank decision changes.
+    // Equilibrate the Jacobian, rows then columns, and use a tight pivot
+    // threshold before the rank test. Eigen's SparseQR calls a column linearly
+    // dependent below a threshold proportional to the largest column norm, and
+    // our equations and parameters mix dimensionless, length, area and higher
+    // magnitudes whose spread grows as the sketch moves away from unit size
+    // either way: at large scale a genuine pivot slips under the threshold and
+    // a non-redundant constraint is reported redundant (#1769). Scaling every
+    // row and column to unit norm makes the criterion unit-consistent, and a
+    // tight absolute threshold still catches a true dependency. Rank is
+    // invariant under nonsingular row and column scaling, so only the
+    // numerical decision changes.
     SparseMatrix<double> A = mat.A.num;
+    VectorXd rowSq = VectorXd::Zero(A.rows());
+    for(int j = 0; j < A.outerSize(); j++)
+        for(SparseMatrix<double>::InnerIterator it(A, j); it; ++it)
+            rowSq[it.row()] += it.value() * it.value();
+    for(int j = 0; j < A.outerSize(); j++)
+        for(SparseMatrix<double>::InnerIterator it(A, j); it; ++it)
+            if(rowSq[it.row()] > 0.0) it.valueRef() /= sqrt(rowSq[it.row()]);
     for(int j = 0; j < A.outerSize(); j++) {
         double norm = 0.0;
         for(SparseMatrix<double>::InnerIterator it(A, j); it; ++it)
@@ -278,10 +289,39 @@ int System::CalculateRank() {
         }
     }
     SparseQR <SparseMatrix<double>, COLAMDOrdering<int>> solver;
-    solver.setPivotThreshold(1e-9);   // absolute, on unit-normalized columns
+    solver.setPivotThreshold(1e-9);   // absolute, on equilibrated rows and columns
     solver.compute(A);
     int result = solver.rank();
+
+    // SparseQR orders columns to reduce fill, not for numerical pivoting, so
+    // near dependent equations can still come out as full row rank, and a
+    // small Newton step later flips the answer: a redundancy that appears
+    // only on the second solve (#1723). Keep the fast path, but when QR says
+    // full row rank while its R diagonal spans more than six orders of
+    // magnitude, take the rank from an SVD of the equilibrated matrix. From
+    // upstream PR #1818 (alken1t15), which applies the same check to the
+    // unequilibrated Jacobian; here it runs on the matrix QR just saw.
+    if(result == mat.m && mat.m > 1) {
+        double smallest = HUGE_VAL, largest = 0.0;
+        const auto &r = solver.matrixR();
+        for(int i = 0; i < result; i++) {
+            const double pivot = fabs(r.coeff(i, i));
+            smallest = std::min(smallest, pivot);
+            largest  = std::max(largest, pivot);
+        }
+        if(smallest < 1e-6 * largest) {
+            JacobiSVD<MatrixXd> svd{MatrixXd(A)};
+            svd.setThreshold(1e-9);   // relative to the largest singular value
+            result = (int)svd.rank();
+        }
+    }
     return result;
+}
+
+double System::ScaledResidual(int i) const {
+    const double f = fabs(mat.B.num[i]);
+    if(i < mat.rowNorm.size() && mat.rowNorm[i] > 0.0) return f / mat.rowNorm[i];
+    return f;
 }
 
 bool System::TestRank(int *dof, int *rank) {
@@ -350,25 +390,66 @@ bool System::SolveLeastSquares() {
         //     z = (A*A')^-1*B = P*R^-1*R'^-1*P'*B,
         // which is two triangular solves, and the rank decision is taken on
         // R (whose pivots scale like A, not like A*A').
-        SparseMatrix<double> At = mat.A.num.transpose();
-        At.makeCompressed();
+        //
+        // [HobbyCAD] That decision still compares rows of different units:
+        // on a 100 m sketch a tangency row (mm^2) has a gradient of about
+        // 1e5 and a curvature row about 1e-10, and QR drops the curvature
+        // row as if it were zero, so every step leaves it unsolved. Scaling
+        // each row to unit norm first gives the same minimum-norm step when
+        // the rows are independent (D*A*x = D*B has the solutions of
+        // A*x = B), so do that, unless the scaled factorization is rank
+        // deficient or ill-conditioned (its R diagonal spans more than six
+        // orders of magnitude, the test CalculateRank() uses). Then the
+        // system is redundant or nearly so, and which nearly dependent row
+        // gets dropped matters: keep the unscaled step, which converges on
+        // those (#1723's model diverges with the scaled one).
+        auto minNormStep = [&](const VectorXd &rs, bool *wellConditioned) {
+            SparseMatrix<double> As = rs.asDiagonal() * mat.A.num;
+            SparseMatrix<double> At = As.transpose();
+            At.makeCompressed();
 
-        SparseQR<SparseMatrix<double>, COLAMDOrdering<int>> solver;
-        solver.compute(At);
-        if(solver.info() != Success) return false;
+            SparseQR<SparseMatrix<double>, COLAMDOrdering<int>> solver;
+            solver.compute(At);
+            if(solver.info() != Success) return false;
 
-        const int rank = (int)solver.rank();
-        VectorXd rhs = solver.colsPermutation().transpose() * mat.B.num;
-        VectorXd v   = VectorXd::Zero(mat.m);
-        if(rank > 0) {
-            SparseMatrix<double> R = solver.matrixR().topLeftCorner(rank, rank);
-            VectorXd w = R.triangularView<Upper>().transpose()
-                             .solve(rhs.topRows(rank));
-            v.topRows(rank) = R.triangularView<Upper>().solve(w);
+            const int rank = (int)solver.rank();
+            double rmin = HUGE_VAL, rmax = 0.0;
+            for(int k = 0; k < rank; k++) {
+                const double d = fabs(solver.matrixR().coeff(k, k));
+                rmin = std::min(rmin, d);
+                rmax = std::max(rmax, d);
+            }
+            *wellConditioned = (rank == mat.m && rmin >= 1e-6 * rmax);
+
+            VectorXd rhs = solver.colsPermutation().transpose() * rs.cwiseProduct(mat.B.num);
+            VectorXd v   = VectorXd::Zero(mat.m);
+            if(rank > 0) {
+                SparseMatrix<double> R = solver.matrixR().topLeftCorner(rank, rank);
+                VectorXd w = R.triangularView<Upper>().transpose()
+                                 .solve(rhs.topRows(rank));
+                v.topRows(rank) = R.triangularView<Upper>().solve(w);
+            }
+            VectorXd z = solver.colsPermutation() * v;
+
+            mat.X = As.transpose() * z;
+            return true;
+        };
+
+        VectorXd rowSq = VectorXd::Zero(mat.m);
+        for(int k = 0; k < mat.A.num.outerSize(); k++) {
+            for(SparseMatrix<double>::InnerIterator it(mat.A.num, k); it; ++it) {
+                rowSq[it.row()] += it.value() * it.value();
+            }
         }
-        VectorXd z = solver.colsPermutation() * v;
-
-        mat.X = mat.A.num.transpose() * z;
+        VectorXd rs = VectorXd::Ones(mat.m);
+        for(int k = 0; k < mat.m; k++) {
+            if(rowSq[k] > 0.0) rs[k] = 1.0 / sqrt(rowSq[k]);
+        }
+        bool wellConditioned;
+        if(!minNormStep(rs, &wellConditioned)) return false;
+        if(!wellConditioned) {
+            if(!minNormStep(VectorXd::Ones(mat.m), &wellConditioned)) return false;
+        }
     } else {
         // More equations than unknowns; A' is wide, which Eigen's sparse QR
         // does not handle, so fall back to the normal equations. A system
@@ -400,9 +481,30 @@ bool System::NewtonSolve() {
         mat.B.num[i] = (mat.B.sym[i])->Eval();
     }
 
+    // [HobbyCAD] Converged when every equation is within CONVERGE_TOLERANCE of
+    // satisfied, measured as ScaledResidual(): |F_i| / |grad F_i|, the same
+    // first-order distance the line search below weighs by. Comparing |F_i|
+    // itself with an absolute tolerance treats an area, a curvature and a
+    // fifth power of length as if they were lengths, which the sketch's size
+    // decides: a big sketch can never get a mm^2 residual under 1e-8 and fails
+    // to converge, while a 1/mm residual passes long before the geometry is
+    // right. The Jacobian evaluated here is reused by the next iteration.
+    bool jacobianFresh = false;
+    auto evalRowNorms = [&]() {
+        EvalJacobian();
+        jacobianFresh = true;
+        mat.rowNorm = Eigen::VectorXd::Zero(mat.m);
+        for(int k = 0; k < mat.A.num.outerSize(); k++) {
+            for(Eigen::SparseMatrix<double>::InnerIterator it(mat.A.num, k); it; ++it) {
+                mat.rowNorm[it.row()] += it.value()*it.value();
+            }
+        }
+        mat.rowNorm = mat.rowNorm.cwiseSqrt();
+    };
     auto isConverged = [&]() {
+        evalRowNorms();
         for(int k = 0; k < mat.m; k++) {
-            if(fabs(mat.B.num[k]) > CONVERGE_TOLERANCE) return false;
+            if(ScaledResidual(k) > CONVERGE_TOLERANCE) return false;
         }
         return true;
     };
@@ -442,7 +544,11 @@ bool System::NewtonSolve() {
         }
         for(int k = 0; k < mat.m; k++) {
             mat.B.num[k] = (mat.B.sym[k])->Eval();
-            if(IsReasonable(mat.B.num[k])) return false;
+            // [HobbyCAD] Judge the residual in its own units, as the
+            // convergence test does (rowScale is 1/|grad F_k| at the point
+            // the step starts from): a raw 1e11 is reached by a mm^5
+            // residual on a 1 m sketch, which is nowhere near runaway.
+            if(IsReasonable(mat.B.num[k] * rowScale[k])) return false;
         }
         return true;
     };
@@ -451,20 +557,14 @@ bool System::NewtonSolve() {
     // no step could improve on a zero residual, so don't go looking for one.
     converged = isConverged();
     if(!converged) do {
-        // And evaluate the Jacobian at our initial operating point.
-        EvalJacobian();
+        // The Jacobian at our operating point, which the convergence test
+        // has normally just evaluated.
+        if(!jacobianFresh) evalRowNorms();
+        jacobianFresh = false;   // SolveLeastSquares() scales it in place
 
         rowScale = Eigen::VectorXd::Ones(mat.m);
-        {
-            Eigen::VectorXd rowSq = Eigen::VectorXd::Zero(mat.m);
-            for(int k = 0; k < mat.A.num.outerSize(); k++) {
-                for(Eigen::SparseMatrix<double>::InnerIterator it(mat.A.num, k); it; ++it) {
-                    rowSq[it.row()] += it.value()*it.value();
-                }
-            }
-            for(i = 0; i < mat.m; i++) {
-                if(rowSq[i] > 0) rowScale[i] = 1/sqrt(rowSq[i]);
-            }
+        for(i = 0; i < mat.m; i++) {
+            if(mat.rowNorm[i] > 0) rowScale[i] = 1/mat.rowNorm[i];
         }
 
         if(!SolveLeastSquares()) break;
@@ -500,19 +600,19 @@ bool System::NewtonSolve() {
     return converged;
 }
 
-void System::WriteEquationsExceptFor(hConstraint hc, Group *g) {
+void System::WriteEquationsExceptFor(Sketch *sketch, hConstraint hc, Group *g) {
     // Generate all the equations from constraints in this group
-    for(auto &con : SK.constraint) {
+    for(auto &con : sketch->constraint) {
         ConstraintBase *c = &con;
         if(c->group != g->h) continue;
         if(c->h == hc) continue;
 
         if(c->HasLabel() && c->type != Constraint::Type::COMMENT &&
-                g->allDimsReference)
+                c->type != Constraint::Type::RELATION && g->allDimsReference)
         {
             // When all dimensions are reference, we adjust them to display
             // the correct value, and then don't generate any equations.
-            c->ModifyToSatisfy();
+            c->ModifyToSatisfy(sketch);
             continue;
         }
         if(g->relaxConstraints && c->type != Constraint::Type::POINTS_COINCIDENT) {
@@ -522,26 +622,27 @@ void System::WriteEquationsExceptFor(hConstraint hc, Group *g) {
             continue;
         }
 
-        c->GenerateEquations(&eq);
+        c->GenerateEquations(sketch, &eq);
     }
     // And the equations from entities
-    for(auto &ent : SK.entity) {
+    for(auto &ent : sketch->entity) {
         EntityBase *e = &ent;
         if(e->group != g->h) continue;
 
         e->GenerateEquations(&eq);
     }
     // And from the groups themselves
-    g->GenerateEquations(&eq);
+    g->GenerateEquations(sketch, &eq);
 }
 
-void System::FindWhichToRemoveToFixJacobian(Group *g, List<hConstraint> *bad, bool forceDofCheck) {
+void System::FindWhichToRemoveToFixJacobian(Sketch *sketch, Group *g, List<hConstraint> *bad,
+                                            bool forceDofCheck) {
     auto time = GetMilliseconds();
     g->solved.timeout = false;
     int a;
 
     for(a = 0; a < 2; a++) {
-        for(auto &con : SK.constraint) {
+        for(auto &con : sketch->constraint) {
             if((GetMilliseconds() - time) > g->solved.findToFixTimeout) {
                 g->solved.timeout = true;
                 return;
@@ -560,7 +661,7 @@ void System::FindWhichToRemoveToFixJacobian(Group *g, List<hConstraint> *bad, bo
 
             param.ClearTags();
             eq.Clear();
-            WriteEquationsExceptFor(c->h, g);
+            WriteEquationsExceptFor(sketch, c->h, g);
             eq.ClearTags();
 
             // It's a major speedup to solve the easy ones by substitution here,
@@ -569,7 +670,7 @@ void System::FindWhichToRemoveToFixJacobian(Group *g, List<hConstraint> *bad, bo
                 SolveBySubstitution();
             }
 
-            WriteJacobian(0);
+            WriteJacobian(sketch, 0);
             EvalJacobian();
 
             int rank = CalculateRank();
@@ -581,10 +682,10 @@ void System::FindWhichToRemoveToFixJacobian(Group *g, List<hConstraint> *bad, bo
     }
 }
 
-SolveResult System::Solve(Group *g, int *dof, List<hConstraint> *bad,
+SolveResult System::Solve(Sketch *sketch, Group *g, int *dof, List<hConstraint> *bad,
                           bool andFindBad, bool andFindFree, bool forceDofCheck)
 {
-    WriteEquationsExceptFor(Constraint::NO_CONSTRAINT, g);
+    WriteEquationsExceptFor(sketch, Constraint::NO_CONSTRAINT, g);
 
     bool rankOk;
 
@@ -628,7 +729,7 @@ SolveResult System::Solve(Group *g, int *dof, List<hConstraint> *bad,
 
         e.tag  = alone;
         p->tag = alone;
-        WriteJacobian(alone);
+        WriteJacobian(sketch, alone);
         if(!NewtonSolve()) {
             // We don't do the rank test, so let's arbitrarily return
             // the DIDNT_CONVERGE result here.
@@ -641,7 +742,7 @@ SolveResult System::Solve(Group *g, int *dof, List<hConstraint> *bad,
 
     // Now write the Jacobian for what's left, and do a rank test; that
     // tells us if the system is inconsistently constrained.
-    if(!WriteJacobian(0)) {
+    if(!WriteJacobian(sketch, 0)) {
         return SolveResult::TOO_MANY_UNKNOWNS;
     }
     // Clear dof value in order to have indication when dof is actually not calculated
@@ -657,9 +758,9 @@ SolveResult System::Solve(Group *g, int *dof, List<hConstraint> *bad,
     // Here we are want to calculate dof even when redundant is allowed, so just handle suppressing
     rankOk = (!g->suppressDofCalculation) ? TestRank(dof) : true;
     if(!rankOk) {
-        if(andFindBad) FindWhichToRemoveToFixJacobian(g, bad, forceDofCheck);
+        if(andFindBad) FindWhichToRemoveToFixJacobian(sketch, g, bad, forceDofCheck);
     } else {
-        MarkParamsFree(andFindFree);
+        MarkParamsFree(sketch, andFindFree);
     }
     // System solved correctly, so write the new values back in to the
     // main parameter table.
@@ -667,7 +768,7 @@ SolveResult System::Solve(Group *g, int *dof, List<hConstraint> *bad,
         auto it = subMap.find(p.h);
         double val = it == subMap.end() ? p.val : it->second->val;
 
-        Param *pp = SK.GetParam(p.h);
+        Param *pp = sketch->GetParam(p.h);
         pp->val = val;
         pp->known = true;
         // [HobbyCAD] Propagate free-ness through substitution the same way the
@@ -681,15 +782,17 @@ SolveResult System::Solve(Group *g, int *dof, List<hConstraint> *bad,
     return rankOk ? SolveResult::OKAY : SolveResult::REDUNDANT_OKAY;
 
 didnt_converge:
-    SK.constraint.ClearTags();
+    sketch->constraint.ClearTags();
     // Not using range-for here because index is used in additional ways
     for(size_t i = 0; i < mat.eq.size(); i++) {
-        if(fabs(mat.B.num[i]) > CONVERGE_TOLERANCE || IsReasonable(mat.B.num[i])) {
+        // [HobbyCAD] The same measure the convergence test used.
+        const double residual = ScaledResidual((int)i);
+        if(residual > CONVERGE_TOLERANCE || IsReasonable(residual)) {
             // This constraint is unsatisfied.
             if(!mat.eq[i]->h.isFromConstraint()) continue;
 
             hConstraint hc = mat.eq[i]->h.constraint();
-            ConstraintBase *c = SK.constraint.FindByIdNoOops(hc);
+            ConstraintBase *c = sketch->constraint.FindByIdNoOops(hc);
             if(!c) continue;
             // Don't double-show constraints that generated multiple
             // unsatisfied equations
@@ -703,10 +806,10 @@ didnt_converge:
     return rankOk ? SolveResult::DIDNT_CONVERGE : SolveResult::REDUNDANT_DIDNT_CONVERGE;
 }
 
-SolveResult System::SolveRank(Group *g, int *rank, int *dof, List<hConstraint> *bad,
+SolveResult System::SolveRank(Sketch *sketch, Group *g, int *rank, int *dof, List<hConstraint> *bad,
                               bool andFindBad, bool andFindFree)
 {
-    WriteEquationsExceptFor(Constraint::NO_CONSTRAINT, g);
+    WriteEquationsExceptFor(sketch, Constraint::NO_CONSTRAINT, g);
 
     // All params and equations are assigned to group zero.
     param.ClearTags();
@@ -714,7 +817,7 @@ SolveResult System::SolveRank(Group *g, int *rank, int *dof, List<hConstraint> *
 
     // Now write the Jacobian, and do a rank test; that
     // tells us if the system is inconsistently constrained.
-    if(!WriteJacobian(0)) {
+    if(!WriteJacobian(sketch, 0)) {
         return SolveResult::TOO_MANY_UNKNOWNS;
     }
 
@@ -723,10 +826,10 @@ SolveResult System::SolveRank(Group *g, int *rank, int *dof, List<hConstraint> *
         // When we are testing with redundant allowed, we don't want to have additional info
         // about redundants since this test is working only for single redundant constraint
         if(!g->suppressDofCalculation && !g->allowRedundant) {
-            if(andFindBad) FindWhichToRemoveToFixJacobian(g, bad, true);
+            if(andFindBad) FindWhichToRemoveToFixJacobian(sketch, g, bad, true);
         }
     } else {
-        MarkParamsFree(andFindFree);
+        MarkParamsFree(sketch, andFindFree);
     }
     return rankOk ? SolveResult::OKAY : SolveResult::REDUNDANT_OKAY;
 }
@@ -741,7 +844,7 @@ void System::Clear() {
     mat.A.sym.setZero();
 }
 
-void System::MarkParamsFree(bool find) {
+void System::MarkParamsFree(Sketch *sketch, bool find) {
     // If requested, find all the free (unbound) variables. This might be
     // more than the number of degrees of freedom. Don't always do this,
     // because the display would get annoying and it's slow.
@@ -751,7 +854,7 @@ void System::MarkParamsFree(bool find) {
         if(find) {
             if(p.tag == 0) {
                 p.tag = VAR_DOF_TEST;
-                WriteJacobian(0);
+                WriteJacobian(sketch, 0);
                 EvalJacobian();
                 int rank = CalculateRank();
                 if(rank == mat.m) {

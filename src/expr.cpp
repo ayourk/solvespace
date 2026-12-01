@@ -273,13 +273,13 @@ int Expr::Children() const {
         case Op::PARAM:
         case Op::PARAM_PTR:
         case Op::CONSTANT:
-        case Op::VARIABLE:
             return 0;
 
         case Op::PLUS:
         case Op::MINUS:
         case Op::TIMES:
         case Op::DIV:
+        case Op::ATAN2:
             return 2;
 
         case Op::NEGATE:
@@ -353,7 +353,6 @@ double Expr::Eval() const {
         case Op::PARAM_PTR:     return parp->val;
 
         case Op::CONSTANT:      return v;
-        case Op::VARIABLE:      ssassert(false, "Not supported yet");
 
         case Op::PLUS:          return a->Eval() + b->Eval();
         case Op::MINUS:         return a->Eval() - b->Eval();
@@ -367,6 +366,7 @@ double Expr::Eval() const {
         case Op::COS:           return cos(a->Eval());
         case Op::ACOS:          return acos(a->Eval());
         case Op::ASIN:          return asin(a->Eval());
+        case Op::ATAN2:         return atan2(a->Eval(), b->Eval());
     }
     ssassert(false, "Unexpected operation");
 }
@@ -379,7 +379,6 @@ Expr *Expr::PartialWrt(hParam p) const {
         case Op::PARAM:     return From(p == parh ? 1 : 0);
 
         case Op::CONSTANT:  return From(0.0);
-        case Op::VARIABLE:  ssassert(false, "Not supported yet");
 
         case Op::PLUS:      return (a->PartialWrt(p))->Plus(b->PartialWrt(p));
         case Op::MINUS:     return (a->PartialWrt(p))->Minus(b->PartialWrt(p));
@@ -410,6 +409,11 @@ Expr *Expr::PartialWrt(hParam p) const {
         case Op::ACOS:
             return (From(-1)->Div((From(1)->Minus(a->Square()))->Sqrt()))
                         ->Times(a->PartialWrt(p));
+
+        case Op::ATAN2:
+            // d atan2(y, x) = (x dy - y dx) / (x^2 + y^2)
+            return ((b->Times(a->PartialWrt(p)))->Minus(a->Times(b->PartialWrt(p))))
+                        ->Div((a->Square())->Plus(b->Square()));
     }
     ssassert(false, "Unexpected operation");
 }
@@ -461,13 +465,13 @@ Expr *Expr::FoldConstants(bool allocCopy, size_t depth) {
         case Op::PARAM_PTR:
         case Op::PARAM:
         case Op::CONSTANT:
-        case Op::VARIABLE:
             break;
 
         case Op::MINUS:
         case Op::TIMES:
         case Op::DIV:
         case Op::PLUS:
+        case Op::ATAN2:
             if(depth > 0) {
                 n->a = a->FoldConstants(allocCopy, depth - 1);
                 n->b = b->FoldConstants(allocCopy, depth - 1);
@@ -480,25 +484,33 @@ Expr *Expr::FoldConstants(bool allocCopy, size_t depth) {
                 n->v = nv;
                 break;
             }
+            // [HobbyCAD] These identities fold only an exact 0 or 1. They were
+            // tested with Tol(), an absolute 0.001, so any constant factor below
+            // 0.001 became 0 and any between 0.999 and 1.001 became 1. The
+            // Jacobian is built from folded derivatives, and the derivative of
+            // f/c is (f'c)/c^2, so dividing an equation by a small constant
+            // erased its whole row: the rank test then lost the equation and
+            // reported the sketch inconsistent. How small "small" is depends on
+            // the units of the equation and the size of the sketch.
             // x + 0 = 0 + x = x
-            if(op == Op::PLUS && n->b->op == Op::CONSTANT && Tol(n->b->v, 0)) {
+            if(op == Op::PLUS && n->b->op == Op::CONSTANT && EXACT(n->b->v == 0.0)) {
                 *n = *(n->a); break;
             }
-            if(op == Op::PLUS && n->a->op == Op::CONSTANT && Tol(n->a->v, 0)) {
+            if(op == Op::PLUS && n->a->op == Op::CONSTANT && EXACT(n->a->v == 0.0)) {
                 *n = *(n->b); break;
             }
             // 1*x = x*1 = x
-            if(op == Op::TIMES && n->b->op == Op::CONSTANT && Tol(n->b->v, 1)) {
+            if(op == Op::TIMES && n->b->op == Op::CONSTANT && EXACT(n->b->v == 1.0)) {
                 *n = *(n->a); break;
             }
-            if(op == Op::TIMES && n->a->op == Op::CONSTANT && Tol(n->a->v, 1)) {
+            if(op == Op::TIMES && n->a->op == Op::CONSTANT && EXACT(n->a->v == 1.0)) {
                 *n = *(n->b); break;
             }
             // 0*x = x*0 = 0
-            if(op == Op::TIMES && n->b->op == Op::CONSTANT && Tol(n->b->v, 0)) {
+            if(op == Op::TIMES && n->b->op == Op::CONSTANT && EXACT(n->b->v == 0.0)) {
                 n->op = Op::CONSTANT; n->v = 0; break;
             }
-            if(op == Op::TIMES && n->a->op == Op::CONSTANT && Tol(n->a->v, 0)) {
+            if(op == Op::TIMES && n->a->op == Op::CONSTANT && EXACT(n->a->v == 0.0)) {
                 n->op = Op::CONSTANT; n->v = 0; break;
             }
 
@@ -592,7 +604,6 @@ std::string Expr::Print() const {
         case Op::PARAM_PTR: return ssprintf("param(p%08x)", parp->h.v);
 
         case Op::CONSTANT:  return ssprintf("%.3f", v);
-        case Op::VARIABLE:  return "(var)";
 
         case Op::PLUS:      c = '+'; goto p;
         case Op::MINUS:     c = '-'; goto p;
@@ -609,6 +620,7 @@ p:
         case Op::COS:       return "(cos " + a->Print() + ")";
         case Op::ASIN:      return "(asin " + a->Print() + ")";
         case Op::ACOS:      return "(acos " + a->Print() + ")";
+        case Op::ATAN2:     return "(atan2 " + a->Print() + " " + b->Print() + ")";
     }
     ssassert(false, "Unexpected operation");
 }
@@ -648,6 +660,10 @@ public:
     std::string::const_iterator it, end;
     std::vector<Token> stack;
 
+    // The named parameters that may be used, or NULL if there are none
+    const ParamNames *names;
+    int namesUsed;
+
     char ReadChar();
     char PeekChar();
 
@@ -663,7 +679,8 @@ public:
     bool Reduce(std::string *error);
     bool Parse(std::string *error, size_t reduceUntil = 0);
 
-    static Expr *Parse(const std::string &input, std::string *error);
+    static Expr *Parse(const std::string &input, std::string *error,
+                       const ParamNames *names, int *namesUsed);
 };
 
 ExprParser::Token ExprParser::Token::From(TokenType type, Expr *expr) {
@@ -741,10 +758,7 @@ ExprParser::Token ExprParser::Lex(std::string *error) {
 
     Token t = Token::From();
     char c = PeekChar();
-    if(isupper(c)) {
-        std::string n = ReadWord();
-        t = Token::From(TokenType::OPERAND, Expr::Op::VARIABLE);
-    } else if(isalpha(c)) {
+    if(isalpha(c)) {
         std::string s = ReadWord();
         if(s == "sqrt") {
             t = Token::From(TokenType::UNARY_OP, Expr::Op::SQRT);
@@ -761,6 +775,10 @@ ExprParser::Token ExprParser::Lex(std::string *error) {
         } else if(s == "pi") {
             t = Token::From(TokenType::OPERAND, Expr::Op::CONSTANT);
             t.expr->v = PI;
+        } else if(names != NULL && names->count(s) > 0) {
+            t = Token::From(TokenType::OPERAND, Expr::Op::PARAM);
+            t.expr->parh = names->at(s);
+            namesUsed++;
         } else {
             *error = "'" + s + "' is not a valid variable, function or constant";
         }
@@ -932,24 +950,65 @@ bool ExprParser::Parse(std::string *error, size_t reduceUntil) {
     return true;
 }
 
-Expr *ExprParser::Parse(const std::string &input, std::string *error) {
+Expr *ExprParser::Parse(const std::string &input, std::string *error,
+                        const ParamNames *names, int *namesUsed) {
     ExprParser parser;
     parser.it  = input.cbegin();
     parser.end = input.cend();
+    parser.names = names;
+    parser.namesUsed = 0;
     if(!parser.Parse(error)) return NULL;
 
     Token r = parser.PopOperand(error);
     if(r.IsError()) return NULL;
+    if(namesUsed != NULL) *namesUsed = parser.namesUsed;
     return r.expr;
 }
 
-Expr *Expr::Parse(const std::string &input, std::string *error) {
-    return ExprParser::Parse(input, error);
+bool Expr::IsReservedName(const std::string &name) {
+    // The functions and constants that the parser knows by name.
+    return name == "sqrt" || name == "square" || name == "sin" || name == "cos" ||
+           name == "asin" || name == "acos" || name == "pi";
 }
 
-Expr *Expr::From(const std::string &input, bool popUpError) {
+std::vector<std::string> Expr::FindUndefinedNames(const std::string &input,
+                                                  const ParamNames *names) {
+    std::vector<std::string> result;
+    size_t i = 0;
+    while(i < input.size()) {
+        char c = input[i];
+        if(isdigit(c) || c == '.') {
+            // A number, which may have an exponent, like LexNumber() reads it
+            while(i < input.size() &&
+                  (isdigit(input[i]) || input[i] == 'e' || input[i] == 'E' ||
+                   input[i] == '.' || input[i] == '_')) {
+                i++;
+            }
+        } else if(isalpha(c)) {
+            // A name, like ReadWord() reads it
+            size_t start = i;
+            while(i < input.size() && isalnum(input[i])) i++;
+            std::string name = input.substr(start, i - start);
+            if(!IsReservedName(name) && names->count(name) == 0 &&
+               std::find(result.begin(), result.end(), name) == result.end()) {
+                result.push_back(name);
+            }
+        } else {
+            i++;
+        }
+    }
+    return result;
+}
+
+Expr *Expr::Parse(const std::string &input, std::string *error,
+                  const ParamNames *names, int *namesUsed) {
+    return ExprParser::Parse(input, error, names, namesUsed);
+}
+
+Expr *Expr::From(const std::string &input, bool popUpError,
+                 const ParamNames *names, int *namesUsed) {
     std::string error;
-    Expr *e = ExprParser::Parse(input, &error);
+    Expr *e = ExprParser::Parse(input, &error, names, namesUsed);
     if(!e) {
         dbp("Parse/lex error: %s", error.c_str());
         if(popUpError) {

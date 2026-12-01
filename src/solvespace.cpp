@@ -153,6 +153,18 @@ void SolveSpaceUI::Init() {
     if(TW.window && GW.window) {
         TW.window->ThawPosition(settings, "TextWindow");
         GW.window->ThawPosition(settings, "GraphicsWindow");
+        if(TW.window->CanDock()) {
+            uint32_t side = settings->ThawInt("TextWindowDock",
+                                              (uint32_t)Platform::Window::DockSide::RIGHT);
+            if(side > (uint32_t)Platform::Window::DockSide::RIGHT) {
+                side = (uint32_t)Platform::Window::DockSide::RIGHT;
+            }
+            TW.window->SetDockSide((Platform::Window::DockSide)side);
+            // The dock menu needs the text window, which did not exist yet
+            // when the main menu was first built.
+            GW.PopulateMainMenu();
+            GW.EnsureValidActives();
+        }
         TW.window->SetVisible(true);
         GW.window->SetVisible(true);
         GW.window->Focus();
@@ -210,6 +222,9 @@ void SolveSpaceUI::Exit() {
 
     GW.window->FreezePosition(settings, "GraphicsWindow");
     TW.window->FreezePosition(settings, "TextWindow");
+    if(TW.window->CanDock()) {
+        settings->FreezeInt("TextWindowDock", (uint32_t)TW.window->GetDockSide());
+    }
 
     // Recent files
     for(size_t i = 0; i < MAX_RECENT; i++) {
@@ -322,7 +337,7 @@ void SolveSpaceUI::Refresh() {
 		// Clear the flag so that if the call to GenerateAll is blocked by a Message or Error, 
 		// subsequent refreshes do not try to Generate again.
         scheduledGenerateAll = false;
-        GenerateAll(Generate::DIRTY, /*andFindFree=*/false, /*genForBBox=*/false);   
+        GenerateAll(Generate::DIRTY, /*andFindFree=*/false);
     }
     if(scheduledShowTW) {
         scheduledShowTW = false;
@@ -864,7 +879,10 @@ void SolveSpaceUI::MenuAnalyze(Command id) {
         case Command::STEP_DIM:
             if(gs.constraints == 1 && gs.n == 0) {
                 Constraint *c = SK.GetConstraint(gs.constraint[0]);
-                if(c->HasLabel() && !c->reference) {
+                if(c->HasExpression()) {
+                    Error(_("Can't step a dimension that is set by an expression."));
+                } else if(c->HasLabel() && !c->reference &&
+                          c->type != Constraint::Type::RELATION) {
                     SS.TW.stepDim.finish = c->valA;
                     SS.TW.stepDim.steps = 10;
                     SS.TW.stepDim.isDistance =
@@ -1129,6 +1147,7 @@ PACKAGE_VERSION, 2026);
 }
 
 void SolveSpaceUI::Clear() {
+    ClearLinkedSketches();
     sys.Clear();
     for(int i = 0; i < MAX_UNDO; i++) {
         if(i < undo.cnt) undo.d[i].Clear();
@@ -1185,7 +1204,7 @@ BBox Sketch::CalculateEntityBBox(bool includingInvisible) {
 
         // arc center point shouldn't be included in bounding box calculation
         if(e.IsPoint() && e.h.isFromRequest()) {
-            Request *r = SK.GetRequest(e.h.request());
+            Request *r = GetRequest(e.h.request());
             if(r->type == Request::Type::ARC_OF_CIRCLE && e.h == r->h.entity(1)) {
                 continue;
             }
@@ -1228,7 +1247,7 @@ Group *Sketch::GetRunningMeshGroupFor(hGroup h) {
         if(g->IsMeshGroup()) {
             return g;
         }
-        g = g->PreviousGroup();
+        g = g->PreviousGroup(&SK);
     }
     return NULL;
 }

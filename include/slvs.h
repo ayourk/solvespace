@@ -33,9 +33,11 @@
  * constants this header describes. Raised whenever a program built against
  * this header could misread a library built from another: a struct changing
  * size or field order, or a constant changing value. The library is
- * libslvshc (SONAME libslvshc.so.1), apart from stock libslvs, whose
- * Slvs_System layout differs. Slvs_CheckAbi() compares the two at run time. */
-#define SLVS_ABI_VERSION              1
+ * libslvshc (SONAME libslvshc.so.2), apart from stock libslvs, whose
+ * Slvs_System layout differs. Slvs_CheckAbi() compares the two at run time.
+ * 2: the fork-only types moved to SLVS_HOBBYCAD_TYPE_BASE, and
+ *    SLVS_C_CIRCLE_LINE_TANGENT took upstream's 100038 (was 100048). */
+#define SLVS_ABI_VERSION              2
 #define SLVS_HAS_ABI_CHECK            1
 /* [HobbyCAD] Slvs_System exposes the free (under-constrained) parameters. */
 #define SLVS_HAS_FREE_PARAMS 1
@@ -49,6 +51,20 @@
 #define SLVS_HAS_CURVATURE_ARC 1
 /* [HobbyCAD] SLVS_C_CURVATURE: dimension signed curvature at a cubic end. */
 #define SLVS_HAS_CURVATURE_DIM 1
+/* [HobbyCAD] SLVS_C_CURVATURE's valA, and a cubic's side of
+ * SLVS_C_CURVATURE_CONTINUOUS, are the true curvature (1/radius). Before
+ * this, both used 1.5 times the true curvature of a cubic: a valA of 1/R
+ * gave a radius of 1.5 R, and a cubic held curvature-continuous with an arc
+ * ended at 2/3 of the arc's curvature. */
+#define SLVS_HAS_TRUE_CURVATURE 1
+/* [HobbyCAD] The solver's numerical decisions no longer depend on the
+ * sketch's size: convergence and the unsatisfied-constraint report measure
+ * each residual against its own gradient, the rank test equilibrates rows
+ * and columns, constant folding keeps small factors, and the curvature-
+ * continuous equation is a curvature difference rather than a fifth power
+ * of length. Before this, G2 failed (or converged to an S-bend) from about
+ * 100 mm, and mm^2 and 1/mm constraints failed or lied at 10-100 m. */
+#define SLVS_HAS_SCALE_INVARIANT_SOLVE 1
 /* [HobbyCAD] SLVS_E_RATIONAL_CUBIC + SLVS_C_PT_ON_RATIONAL_CUBIC (weighted). */
 #define SLVS_HAS_RATIONAL_CUBIC 1
 /* [HobbyCAD] SLVS_C_TANGENT_ANGLE: directed 0-360 tangent-angle dimension. */
@@ -128,12 +144,6 @@ typedef struct {
 #define SLVS_E_CUBIC                80002
 #define SLVS_E_CIRCLE               80003
 #define SLVS_E_ARC_OF_CIRCLE        80004
-#define SLVS_E_RATIONAL_CUBIC       80005  /* [HobbyCAD] rational cubic Bezier */
-#define SLVS_E_TRANSFORM            80006  /* [HobbyCAD] live-source transformed point: a copy of a source point plus a solver-adjustable translation; the copy follows the source. Translate-first; rotate/scale to follow. */
-#define SLVS_E_TRANSFORM_ROT        80007  /* [HobbyCAD] live-source point rotated about Z by a free angle, then translated (planar; arbitrary-axis 3D later). */
-#define SLVS_E_TRANSFORM_SCALE      80008  /* [HobbyCAD] live-source point scaled about origin by a free factor, then translated. */
-#define SLVS_E_TRANSFORM_ROT3D      80009  /* [HobbyCAD] live-source point rotated about a fixed arbitrary axis by a free angle, then translated. */
-#define SLVS_E_ELLIPSE              80010  /* [HobbyCAD] ellipse: center, +major end, +minor end; the entity keeps the axes perpendicular. */
 
 typedef struct {
     Slvs_hEntity    h;
@@ -182,24 +192,12 @@ typedef struct {
 #define SLVS_C_PROJ_PT_DISTANCE         100030
 #define SLVS_C_WHERE_DRAGGED            100031
 #define SLVS_C_CURVE_CURVE_TANGENT      100032
-#define SLVS_C_CURVATURE_CONTINUOUS     100038  /* [HobbyCAD G2] */
-#define SLVS_C_PT_ON_CUBIC              100039  /* [HobbyCAD] point on cubic */
-#define SLVS_C_CURVATURE                100040  /* [HobbyCAD] curvature dimension */
-#define SLVS_C_PT_ON_RATIONAL_CUBIC     100041  /* [HobbyCAD] point on rational cubic */
-#define SLVS_C_TANGENT_ANGLE            100042  /* [HobbyCAD] directed tangent-angle dim */
-#define SLVS_C_CURVATURE_RATIONAL       100043  /* [HobbyCAD] curvature dim, rational cubic */
-#define SLVS_C_TANGENT_ANGLE_RATIONAL   100044  /* [HobbyCAD] tangent-angle dim, rational cubic */
-#define SLVS_C_ARC_MIDPOINT             100045  /* [HobbyCAD] point at an arc's midpoint */
-#define SLVS_C_PT_PT_DISTANCE_MIN       100046  /* [HobbyCAD] d >= valA (inequality via slack; from 0xSeren) */
-#define SLVS_C_PT_PT_DISTANCE_MAX       100047  /* [HobbyCAD] d <= valA (inequality via slack; from 0xSeren) */
-#define SLVS_C_CIRCLE_LINE_TANGENT      100048  /* [HobbyCAD] circle/arc tangent to a line; issue #1492 */
-#define SLVS_C_PT_ON_ELLIPSE            100049  /* [HobbyCAD] point on an ellipse (ptA on entityA) */
-#define SLVS_C_ELLIPSE_LINE_TANGENT     100050  /* [HobbyCAD] ellipse (entityA) tangent to a line (entityB) */
 #define SLVS_C_LENGTH_DIFFERENCE        100033
 #define SLVS_C_ARC_ARC_LEN_RATIO        100034
 #define SLVS_C_ARC_LINE_LEN_RATIO       100035
 #define SLVS_C_ARC_ARC_DIFFERENCE       100036
 #define SLVS_C_ARC_LINE_DIFFERENCE      100037
+#define SLVS_C_CIRCLE_LINE_TANGENT      100038
 
 typedef struct {
     Slvs_hConstraint    h;
@@ -220,6 +218,43 @@ typedef struct {
     int                 other;
     int                 other2;
 } Slvs_Constraint;
+
+/* ------------------------------------------------------------------
+ * [HobbyCAD] Fork-only entity and constraint types.
+ *
+ * Upstream numbers its types in sequence and reserves nothing, so a fork
+ * value placed at upstream's next free number collides with upstream's next
+ * addition: 3.3hc gave SLVS_C_CURVATURE_CONTINUOUS 100038, which upstream
+ * then gave to SLVS_C_CIRCLE_LINE_TANGENT. Every fork-only value is therefore
+ * SLVS_HOBBYCAD_TYPE_BASE plus a number shaped like upstream's own for its
+ * kind, far above anything upstream uses, and upstream's values are never
+ * renumbered. When upstream adopts one of these features under its own
+ * number, the fork moves that one value down to upstream's and raises
+ * SLVS_ABI_VERSION. src/sketch.h holds the internal types to the same rule
+ * (HOBBYCAD_TYPE_BASE), and every value stays below 2^31 because .slvs files
+ * store those with %d.
+ * ------------------------------------------------------------------ */
+#define SLVS_HOBBYCAD_TYPE_BASE       1200000000
+
+#define SLVS_E_RATIONAL_CUBIC         (SLVS_HOBBYCAD_TYPE_BASE + 80005)  /* [HobbyCAD] rational cubic Bezier */
+#define SLVS_E_TRANSFORM              (SLVS_HOBBYCAD_TYPE_BASE + 80006)  /* [HobbyCAD] live-source transformed point: a copy of a source point plus a solver-adjustable translation; the copy follows the source. Translate-first; rotate/scale to follow. */
+#define SLVS_E_TRANSFORM_ROT          (SLVS_HOBBYCAD_TYPE_BASE + 80007)  /* [HobbyCAD] live-source point rotated about Z by a free angle, then translated (planar; arbitrary-axis 3D later). */
+#define SLVS_E_TRANSFORM_SCALE        (SLVS_HOBBYCAD_TYPE_BASE + 80008)  /* [HobbyCAD] live-source point scaled about origin by a free factor, then translated. */
+#define SLVS_E_TRANSFORM_ROT3D        (SLVS_HOBBYCAD_TYPE_BASE + 80009)  /* [HobbyCAD] live-source point rotated about a fixed arbitrary axis by a free angle, then translated. */
+#define SLVS_E_ELLIPSE                (SLVS_HOBBYCAD_TYPE_BASE + 80010)  /* [HobbyCAD] ellipse: center, +major end, +minor end; the entity keeps the axes perpendicular. */
+
+#define SLVS_C_CURVATURE_CONTINUOUS   (SLVS_HOBBYCAD_TYPE_BASE + 100038)  /* [HobbyCAD G2] */
+#define SLVS_C_PT_ON_CUBIC            (SLVS_HOBBYCAD_TYPE_BASE + 100039)  /* [HobbyCAD] point on cubic */
+#define SLVS_C_CURVATURE              (SLVS_HOBBYCAD_TYPE_BASE + 100040)  /* [HobbyCAD] curvature dimension */
+#define SLVS_C_PT_ON_RATIONAL_CUBIC   (SLVS_HOBBYCAD_TYPE_BASE + 100041)  /* [HobbyCAD] point on rational cubic */
+#define SLVS_C_TANGENT_ANGLE          (SLVS_HOBBYCAD_TYPE_BASE + 100042)  /* [HobbyCAD] directed tangent-angle dim */
+#define SLVS_C_CURVATURE_RATIONAL     (SLVS_HOBBYCAD_TYPE_BASE + 100043)  /* [HobbyCAD] curvature dim, rational cubic */
+#define SLVS_C_TANGENT_ANGLE_RATIONAL (SLVS_HOBBYCAD_TYPE_BASE + 100044)  /* [HobbyCAD] tangent-angle dim, rational cubic */
+#define SLVS_C_ARC_MIDPOINT           (SLVS_HOBBYCAD_TYPE_BASE + 100045)  /* [HobbyCAD] point at an arc's midpoint */
+#define SLVS_C_PT_PT_DISTANCE_MIN     (SLVS_HOBBYCAD_TYPE_BASE + 100046)  /* [HobbyCAD] d >= valA (inequality via slack; from 0xSeren) */
+#define SLVS_C_PT_PT_DISTANCE_MAX     (SLVS_HOBBYCAD_TYPE_BASE + 100047)  /* [HobbyCAD] d <= valA (inequality via slack; from 0xSeren) */
+#define SLVS_C_PT_ON_ELLIPSE          (SLVS_HOBBYCAD_TYPE_BASE + 100049)  /* [HobbyCAD] point on an ellipse (ptA on entityA) */
+#define SLVS_C_ELLIPSE_LINE_TANGENT   (SLVS_HOBBYCAD_TYPE_BASE + 100050)  /* [HobbyCAD] ellipse (entityA) tangent to a line (entityB) */
 
 
 typedef struct {

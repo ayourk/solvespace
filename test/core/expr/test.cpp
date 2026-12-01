@@ -76,12 +76,6 @@ TEST_CASE(functions) {
   CHECK_EQ_EPS(e->Eval(), 90);
 }
 
-TEST_CASE(variable) {
-  Expr *e;
-  CHECK_PARSE(e, "Var");
-  CHECK_TRUE(e->op == Expr::Op::VARIABLE);
-}
-
 TEST_CASE(precedence) {
   Expr *e;
   CHECK_PARSE(e, "2 + 3 * 4");
@@ -94,11 +88,50 @@ TEST_CASE(precedence) {
   CHECK_TRUE(e->Eval() == 1);
 }
 
+// [HobbyCAD] Folding keeps every constant factor that is not exactly 0 or 1.
+// The Jacobian is built from folded derivatives; folding a factor below 0.001
+// to 0 erased the row of an equation divided by a small constant.
+TEST_CASE(fold_keeps_small_factors) {
+  hParam p = { 5 };
+  Expr *x = Expr::From(p);
+  Expr *d;
+  d = x->Times(Expr::From(1e-4))->PartialWrt(p)->FoldConstants();
+  CHECK_TRUE(d->Eval() == 1e-4);
+  d = x->Times(Expr::From(1.0005))->PartialWrt(p)->FoldConstants();
+  CHECK_TRUE(d->Eval() == 1.0005);
+  d = x->Div(Expr::From(1e-6))->PartialWrt(p)->FoldConstants();
+  CHECK_EQ_EPS(d->Eval() * 1e-6, 1);
+  d = x->Plus(Expr::From(5e-4))->FoldConstants();
+  CHECK_TRUE(d->op != Expr::Op::PARAM);   // the 5e-4 is still added
+  // Exact identities still fold.
+  CHECK_TRUE(x->Times(Expr::From(0.0))->FoldConstants()->IsZeroConst());
+  CHECK_TRUE(x->Times(Expr::From(1.0))->FoldConstants()->op == Expr::Op::PARAM);
+}
+
+// [HobbyCAD] ATAN2, used for an arc's sweep (#1378).
+TEST_CASE(atan2_op) {
+  Expr *one = Expr::From(1.0), *mone = Expr::From(-1.0);
+  CHECK_EQ_EPS(one->Atan2(mone)->Eval(), 3 * PI / 4);
+  CHECK_EQ_EPS(mone->Atan2(mone)->Eval(), -3 * PI / 4);
+  CHECK_EQ_EPS(mone->Atan2(one)->Eval(), -PI / 4);
+  // 0 - y keeps an exact zero positive, so pi + atan2(0 - y, -x) of a
+  // full circle (y = 0, x > 0) is 2 pi, not 0.
+  Expr *y = Expr::From(0.5)->Minus(Expr::From(0.5));
+  Expr *sweep = Expr::From(PI)->Plus((Expr::From(0.0)->Minus(y))->Atan2(one->Negate()));
+  CHECK_EQ_EPS(sweep->Eval(), 2 * PI);
+  // Constants fold through it.
+  Expr *f = one->Atan2(mone)->FoldConstants();
+  CHECK_TRUE(f->op == Expr::Op::CONSTANT);
+  CHECK_EQ_EPS(f->v, 3 * PI / 4);
+}
+
 TEST_CASE(errors) {
   CHECK_PARSE_ERR("\x01",
                   "Unexpected character");
   CHECK_PARSE_ERR("notavar",
                   "'notavar' is not a valid variable, function or constant");
+  CHECK_PARSE_ERR("Var",
+                  "'Var' is not a valid variable, function or constant");
   CHECK_PARSE_ERR("1e2e3",
                   "'1e2e3' is not a valid number");
   CHECK_PARSE_ERR("_",

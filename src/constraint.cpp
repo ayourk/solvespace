@@ -55,6 +55,7 @@ std::string Constraint::DescriptionString() const {
         case Type::EQUAL_LINE_ARC_LEN:  s = C_("constr-name", "eq-line-len-arc-len"); break;
         case Type::WHERE_DRAGGED:       s = C_("constr-name", "lock-where-dragged"); break;
         case Type::COMMENT:             s = C_("constr-name", "comment"); break;
+        case Type::RELATION:            s = C_("constr-name", "relation"); break;
         default:                        s = "???"; break;
     }
 
@@ -84,6 +85,26 @@ void Constraint::DeleteAllConstraintsFor(Constraint::Type type, hEntity entityA,
     // hover, in case the just-deleted constraint was
     // hovered.
     SS.GW.hover.Clear();
+}
+
+void Constraint::CreateNamedParams(hGroup hg, const std::vector<std::string> &names,
+                                   double value) {
+    Group *g = SK.GetGroup(hg);
+    for(const std::string &name : names) {
+        Request r = {};
+        r.group = hg;
+        r.type = Request::Type::NAMED_PARAMETER;
+        r.str = name;
+        SK.request.AddAndAssignId(&r);
+
+        // Make the parameter now, so that the constraint can use its value
+        // straight away; regenerating keeps it.
+        Param p = {};
+        p.h = r.NamedParam();
+        p.val = value;
+        SK.param.Add(&p);
+        g->paramNames[name] = p.h;
+    }
 }
 
 hConstraint Constraint::AddConstraint(Constraint *c, bool rememberForUndo) {
@@ -333,7 +354,7 @@ void Constraint::MenuConstrain(Command id) {
             }
 
             c.valA = 0;
-            c.ModifyToSatisfy();
+            c.ModifyToSatisfy(&SK);
             AddConstraint(&c);
             newcons.push_back(c);
             break;
@@ -345,6 +366,14 @@ void Constraint::MenuConstrain(Command id) {
                 c.ptA = gs.point[0];
                 for(int k = 1; k < gs.points; k++) {
                     c.ptB = gs.point[k];
+                    newcons.push_back(c);
+                }
+            } else if(gs.circlesOrArcs >= 2 && gs.circlesOrArcs == gs.n) {
+                // Constrain centers of circles and arcs coincident
+                c.type = Type::POINTS_COINCIDENT;
+                c.ptA  = SK.GetEntity(gs.entity[0])->point[0];
+                for(int k = 1; k < gs.circlesOrArcs; k++) {
+                    c.ptB = SK.GetEntity(gs.entity[k])->point[0];
                     newcons.push_back(c);
                 }
             } else if(gs.points == 1 && gs.workplanes == 1 && gs.n == 2) {
@@ -373,6 +402,7 @@ void Constraint::MenuConstrain(Command id) {
                 Error(_("Bad selection for on point / curve / plane constraint. "
                         "This constraint can apply to:\n\n"
                         "    * two or more points (points coincident)\n"
+                        "    * two or more circles and/or arcs (centers coincident)\n"
                         "    * a point and a workplane (point in plane)\n"
                         "    * a point and a line segment (point on line)\n"
                         "    * a point and a circle or arc (point on curve)\n"
@@ -493,7 +523,7 @@ void Constraint::MenuConstrain(Command id) {
             }
 
             c.valA = 0;
-            c.ModifyToSatisfy();
+            c.ModifyToSatisfy(&SK);
             AddConstraint(&c);
             newcons.push_back(c);
             break;
@@ -528,7 +558,7 @@ void Constraint::MenuConstrain(Command id) {
             }
 
             c.valA = 0;
-            c.ModifyToSatisfy();
+            c.ModifyToSatisfy(&SK);
             AddConstraint(&c);
             newcons.push_back(c);
             break;
@@ -742,7 +772,7 @@ void Constraint::MenuConstrain(Command id) {
                 if(c->type == Type::ANGLE) {
                     SS.UndoRemember();
                     c->other = !(c->other);
-                    c->ModifyToSatisfy();
+                    c->ModifyToSatisfy(&SK);
                     break;
                 }
                 if(c->type == Type::EQUAL_ANGLE) {
@@ -758,7 +788,8 @@ void Constraint::MenuConstrain(Command id) {
         case Command::REFERENCE:
             if(gs.constraints == 1 && gs.n == 0) {
                 Constraint *c = SK.GetConstraint(gs.constraint[0]);
-                if(c->HasLabel() && c->type != Type::COMMENT) {
+                if(c->HasLabel() && c->type != Type::COMMENT &&
+                   c->type != Type::RELATION) {
                     SS.UndoRemember();
                     (c->reference) = !(c->reference);
                     SS.MarkGroupDirty(c->group, /*onlyThis=*/true);
@@ -825,7 +856,7 @@ void Constraint::MenuConstrain(Command id) {
                 c.reference = true;
             }
 
-            c.ModifyToSatisfy();
+            c.ModifyToSatisfy(&SK);
             AddConstraint(&c);
             newcons.push_back(c);
             break;
@@ -861,10 +892,7 @@ void Constraint::MenuConstrain(Command id) {
                 newcons.push_back(c);
             } else if(gs.lineSegments == 1 && gs.circlesOrArcs == 1 &&
                       gs.arcs == 0 && gs.n == 2) {
-                // A full circle, not an arc: the branch above handles arcs
-                // and the two cannot both match. No end point is asked for
-                // here because a circle has none -- the tangency lands
-                // wherever the geometry puts it.
+                // Circle-line tangent. The branch above handles arcs - the two cannot both match.
                 Entity *line   = SK.GetEntity(gs.entity[0]),
                        *circle = SK.GetEntity(gs.entity[1]);
                 if(line->type == Entity::Type::CIRCLE) {
@@ -912,6 +940,7 @@ void Constraint::MenuConstrain(Command id) {
                         "    * two or more line segments (parallel)\n"
                         "    * one or more line segments and one or more normals (parallel)\n"
                         "    * two or more normals (parallel)\n"
+                        "    * a line and a circle (tangent)\n"
                         "    * two line segments, arcs, or beziers, that share "
                               "an endpoint (tangent)\n"
                         "    * two line segments, arcs, or beziers, that do not share "
@@ -972,6 +1001,22 @@ void Constraint::MenuConstrain(Command id) {
                 SS.GW.pending.operation = GraphicsWindow::Pending::COMMAND;
                 SS.GW.pending.command = Command::COMMENT;
                 SS.GW.pending.description = _("click center of comment text");
+                SS.ScheduleShowTW();
+            }
+            break;
+
+        case Command::RELATION:
+            if(gs.points == 1 && gs.n == 1) {
+                c.type = Type::RELATION;
+                c.ptA = gs.point[0];
+                c.group       = SS.GW.activeGroup;
+                c.workplane   = SS.GW.ActiveWorkplane();
+                AddConstraint(&c);
+                newcons.push_back(c);
+            } else {
+                SS.GW.pending.operation = GraphicsWindow::Pending::COMMAND;
+                SS.GW.pending.command = Command::RELATION;
+                SS.GW.pending.description = _("click center of relation text");
                 SS.ScheduleShowTW();
             }
             break;

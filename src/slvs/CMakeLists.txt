@@ -78,7 +78,7 @@ set_target_properties(slvs PROPERTIES
     OUTPUT_NAME   slvshc
     PUBLIC_HEADER ${CMAKE_SOURCE_DIR}/include/slvs.h
     VERSION ${PROJECT_VERSION}
-    SOVERSION 1
+    SOVERSION 2
 )
 
 # if(NOT WIN32)

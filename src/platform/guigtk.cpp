@@ -21,6 +21,7 @@
 #include <gtkmm/menu.h>
 #include <gtkmm/menubar.h>
 #include <gtkmm/messagedialog.h>
+#include <gtkmm/paned.h>
 #include <gtkmm/settings.h>
 #include <gtkmm/scrollbar.h>
 #include <gtkmm/separatormenuitem.h>
@@ -490,6 +491,16 @@ protected:
         return get_window()->create_gl_context();
     }
 
+    // GTK destroys the GL context when the widget is unrealized, for example
+    // when it is moved to a different window.
+    void on_unrealize() override {
+        make_current();
+        if(_receiver->onContextLost) {
+            _receiver->onContextLost();
+        }
+        Gtk::GLArea::on_unrealize();
+    }
+
     bool on_render(const Glib::RefPtr<Gdk::GLContext> &context) override {
         if(_receiver->onRender) {
             _receiver->onRender();
@@ -850,55 +861,41 @@ protected:
     }
 };
 
-class GtkWindow : public Gtk::Window {
+// The part of a window that can be moved between top-level windows: the GL
+// widget with its editor overlay, and the scrollbar.
+class GtkWindowContent : public Gtk::Box {
     Platform::Window   *_receiver;
-    Gtk::VBox           _vbox;
-    Gtk::MenuBar       *_menu_bar = NULL;
-    Gtk::HBox           _hbox;
     GtkEditorOverlay    _editor_overlay;
     Gtk::VScrollbar     _scrollbar;
     bool                _is_under_cursor = false;
-    bool                _is_fullscreen = false;
     std::string         _tooltip_text;
     Gdk::Rectangle      _tooltip_area;
 
 public:
-    GtkWindow(Platform::Window *receiver) : _receiver(receiver), _editor_overlay(receiver) {
-        _hbox.pack_start(_editor_overlay, /*expand=*/true, /*fill=*/true);
-        _hbox.pack_end(_scrollbar, /*expand=*/false, /*fill=*/false);
-        _vbox.pack_end(_hbox, /*expand=*/true, /*fill=*/true);
-        add(_vbox);
+    GtkWindowContent(Platform::Window *receiver)
+        : Gtk::Box(Gtk::ORIENTATION_HORIZONTAL),
+          _receiver(receiver), _editor_overlay(receiver) {
+        pack_start(_editor_overlay, /*expand=*/true, /*fill=*/true);
+        pack_end(_scrollbar, /*expand=*/false, /*fill=*/false);
 
-        _vbox.show();
-        _hbox.show();
+        show();
         _editor_overlay.show();
         get_gl_widget().show();
 
         _scrollbar.get_adjustment()->signal_value_changed().
-            connect(sigc::mem_fun(this, &GtkWindow::on_scrollbar_value_changed));
+            connect(sigc::mem_fun(this, &GtkWindowContent::on_scrollbar_value_changed));
 
         get_gl_widget().set_has_tooltip(true);
         get_gl_widget().signal_query_tooltip().
-            connect(sigc::mem_fun(this, &GtkWindow::on_query_tooltip));
-    }
+            connect(sigc::mem_fun(this, &GtkWindowContent::on_query_tooltip));
 
-    bool is_full_screen() const {
-        return _is_fullscreen;
-    }
-
-    Gtk::MenuBar *get_menu_bar() const {
-        return _menu_bar;
-    }
-
-    void set_menu_bar(Gtk::MenuBar *menu_bar) {
-        if(_menu_bar) {
-            _vbox.remove(*_menu_bar);
-        }
-        _menu_bar = menu_bar;
-        if(_menu_bar) {
-            _menu_bar->show_all();
-            _vbox.pack_start(*_menu_bar, /*expand=*/false, /*fill=*/false);
-        }
+        // Track whether the pointer is over the GL widget, for tooltips. Connected before
+        // the widget's own handlers, which still run.
+        get_gl_widget().add_events(Gdk::ENTER_NOTIFY_MASK | Gdk::LEAVE_NOTIFY_MASK);
+        get_gl_widget().signal_enter_notify_event().
+            connect(sigc::mem_fun(this, &GtkWindowContent::on_gl_enter_notify), false);
+        get_gl_widget().signal_leave_notify_event().
+            connect(sigc::mem_fun(this, &GtkWindowContent::on_gl_leave_notify), false);
     }
 
     GtkEditorOverlay &get_editor_overlay() {
@@ -929,18 +926,65 @@ protected:
         return !_tooltip_text.empty() && (keyboard_tooltip || _is_under_cursor);
     }
 
-    bool on_enter_notify_event(GdkEventCrossing* gdk_event) override {
+    bool on_gl_enter_notify(GdkEventCrossing *gdk_event) {
         _is_under_cursor = true;
-
-        return true;
+        return false;
     }
 
-    bool on_leave_notify_event(GdkEventCrossing* gdk_event) override {
+    bool on_gl_leave_notify(GdkEventCrossing *gdk_event) {
         _is_under_cursor = false;
-
-        return true;
+        return false;
     }
 
+    void on_scrollbar_value_changed() {
+        if(_receiver->onScrollbarAdjusted) {
+            _receiver->onScrollbarAdjusted(_scrollbar.get_adjustment()->get_value());
+        }
+    }
+};
+
+// A top-level window: an optional menu bar above the content.
+class GtkWindow : public Gtk::Window {
+    Platform::Window   *_receiver;
+    Gtk::VBox           _vbox;
+    Gtk::MenuBar       *_menu_bar = NULL;
+    bool                _is_fullscreen = false;
+
+public:
+    GtkWindow(Platform::Window *receiver) : _receiver(receiver) {
+        add(_vbox);
+        _vbox.show();
+    }
+
+    bool is_full_screen() const {
+        return _is_fullscreen;
+    }
+
+    Gtk::MenuBar *get_menu_bar() const {
+        return _menu_bar;
+    }
+
+    void set_menu_bar(Gtk::MenuBar *menu_bar) {
+        if(_menu_bar) {
+            _vbox.remove(*_menu_bar);
+        }
+        _menu_bar = menu_bar;
+        if(_menu_bar) {
+            _menu_bar->show_all();
+            _vbox.pack_start(*_menu_bar, /*expand=*/false, /*fill=*/false);
+        }
+    }
+
+    // Puts the widget below the menu bar.
+    void add_content(Gtk::Widget &widget) {
+        _vbox.pack_end(widget, /*expand=*/true, /*fill=*/true);
+    }
+
+    void remove_content(Gtk::Widget &widget) {
+        _vbox.remove(widget);
+    }
+
+protected:
     bool on_delete_event(GdkEventAny* gdk_event) override {
         if(_receiver->onClose) {
             _receiver->onClose();
@@ -962,12 +1006,6 @@ protected:
 
         return true;
     }
-
-    void on_scrollbar_value_changed() {
-        if(_receiver->onScrollbarAdjusted) {
-            _receiver->onScrollbarAdjusted(_scrollbar.get_adjustment()->get_value());
-        }
-    }
 };
 
 //-----------------------------------------------------------------------------
@@ -976,15 +1014,38 @@ protected:
 
 class WindowImplGtk final : public Window {
 public:
-    GtkWindow       gtkWindow;
-    MenuBarRef      menuBar;
+    GtkWindow           gtkWindow;
+    // In a TOPLEVEL window, the content sits between two slots where a TOOL
+    // window's content can be docked: [left slot | [content | right slot]].
+    // The content itself never moves, so its GL context is kept.
+    Gtk::Paned          outerPaned;
+    Gtk::Paned          innerPaned;
+    GtkWindowContent    content;
+    MenuBarRef          menuBar;
 
-    WindowImplGtk(Window::Kind kind) : gtkWindow(this) {
+    // In a TOOL window, the window it can dock into and where it is docked.
+    std::shared_ptr<WindowImplGtk> dockParent;
+    DockSide            dockSide  = DockSide::NONE;
+    int                 dockWidth = 420;
+
+    WindowImplGtk(Window::Kind kind)
+        : gtkWindow(this),
+          outerPaned(Gtk::ORIENTATION_HORIZONTAL),
+          innerPaned(Gtk::ORIENTATION_HORIZONTAL),
+          content(this) {
         switch(kind) {
             case Kind::TOPLEVEL:
+                // The content takes up any change in window size; docked panels
+                // keep their width. Nothing is made smaller than its minimum size.
+                innerPaned.pack1(content, /*resize=*/true, /*shrink=*/false);
+                outerPaned.pack2(innerPaned, /*resize=*/true, /*shrink=*/false);
+                innerPaned.show();
+                outerPaned.show();
+                gtkWindow.add_content(outerPaned);
                 break;
 
             case Kind::TOOL:
+                gtkWindow.add_content(content);
                 gtkWindow.set_type_hint(Gdk::WINDOW_TYPE_HINT_UTILITY);
                 gtkWindow.set_skip_taskbar_hint(true);
                 gtkWindow.set_skip_pager_hint(true);
@@ -999,19 +1060,118 @@ public:
         gtkWindow.set_icon(gdkIcon->copy());
     }
 
+    ~WindowImplGtk() override {
+        if(dockParent) {
+            dockParent->RemoveDocked(content);
+        }
+    }
+
+    // The window and its implementation that currently show the content.
+    WindowImplGtk *TopLevel() {
+        if(dockSide != DockSide::NONE) {
+            return dockParent.get();
+        }
+        return this;
+    }
+
+    // Called on a TOPLEVEL window to dock a TOOL window's content into it.
+    void AddDocked(Gtk::Widget &widget, DockSide side, int width) {
+        if(side == DockSide::LEFT) {
+            outerPaned.pack1(widget, /*resize=*/false, /*shrink=*/false);
+            outerPaned.set_position(width);
+        } else {
+            innerPaned.pack2(widget, /*resize=*/false, /*shrink=*/false);
+            // The position is measured from the left, so it can only be
+            // worked out once the window has a size.
+            pendingRightWidth = width;
+            innerPaned.add_tick_callback(
+                sigc::mem_fun(*this, &WindowImplGtk::OnInnerPanedTick));
+        }
+    }
+
+    void RemoveDocked(Gtk::Widget &widget) {
+        if(outerPaned.get_child1() == &widget) {
+            outerPaned.remove(widget);
+        }
+        if(innerPaned.get_child2() == &widget) {
+            innerPaned.remove(widget);
+            pendingRightWidth = 0;
+        }
+    }
+
+    // Width of the docked panel on the given side, or 0 if not known yet.
+    int GetDockedWidth(DockSide side) {
+        if(side == DockSide::LEFT) {
+            return outerPaned.get_position();
+        }
+        if(pendingRightWidth > 0) {
+            return pendingRightWidth;
+        }
+        int total = innerPaned.get_allocated_width();
+        if(total <= 1) return 0;
+        return total - innerPaned.get_position();
+    }
+
+    bool CanDock() override {
+        return dockParent != nullptr;
+    }
+
+    DockSide GetDockSide() override {
+        return dockSide;
+    }
+
+    void SetDockSide(DockSide side) override {
+        if(!dockParent || side == dockSide) return;
+
+        bool visible = IsVisible();
+        HideEditor();
+
+        // Take the content out of where it is now.
+        if(dockSide == DockSide::NONE) {
+            SetVisible(false);
+            gtkWindow.remove_content(content);
+        } else {
+            int width = dockParent->GetDockedWidth(dockSide);
+            if(width > 0) {
+                dockWidth = width;
+            }
+            dockParent->RemoveDocked(content);
+        }
+
+        dockSide = side;
+        if(side == DockSide::NONE) {
+            content.show();
+            gtkWindow.add_content(content);
+        } else {
+            dockParent->AddDocked(content, side, dockWidth);
+        }
+        SetVisible(visible);
+    }
+
     double GetPixelDensity() override {
-        return gtkWindow.get_screen()->get_resolution();
+        return TopLevel()->gtkWindow.get_screen()->get_resolution();
     }
 
     double GetDevicePixelRatio() override {
-        return gtkWindow.get_scale_factor();
+        return content.get_scale_factor();
     }
 
     bool IsVisible() override {
+        if(dockSide != DockSide::NONE) {
+            return content.get_visible();
+        }
         return gtkWindow.is_visible();
     }
 
     void SetVisible(bool visible) override {
+        if(dockSide != DockSide::NONE) {
+            if(visible) {
+                content.show();
+            } else {
+                content.hide();
+            }
+            return;
+        }
         if(visible) {
             gtkWindow.show();
         } else {
@@ -1020,7 +1180,7 @@ public:
     }
 
     void Focus() override {
-        gtkWindow.present();
+        TopLevel()->gtkWindow.present();
     }
 
     bool IsFullScreen() override {
@@ -1050,15 +1210,25 @@ public:
     }
 
     void GetContentSize(double *width, double *height) override {
-        *width  = gtkWindow.get_gl_widget().get_allocated_width();
-        *height = gtkWindow.get_gl_widget().get_allocated_height();
+        *width  = content.get_gl_widget().get_allocated_width();
+        *height = content.get_gl_widget().get_allocated_height();
     }
 
     void SetMinContentSize(double width, double height) override {
-        gtkWindow.get_gl_widget().set_size_request((int)width, (int)height);
+        content.get_gl_widget().set_size_request((int)width, (int)height);
     }
 
     void FreezePosition(SettingsRef settings, const std::string &key) override {
+        if(dockParent) {
+            if(dockSide != DockSide::NONE) {
+                int width = dockParent->GetDockedWidth(dockSide);
+                if(width > 0) {
+                    dockWidth = width;
+                }
+            }
+            settings->FreezeInt(key + "_DockWidth", dockWidth);
+        }
+
         if(!gtkWindow.is_visible()) return;
 
         int left, top, width, height;
@@ -1089,6 +1259,10 @@ public:
         if(settings->ThawBool(key + "_Maximized", false)) {
             gtkWindow.maximize();
         }
+
+        if(dockParent) {
+            dockWidth = settings->ThawInt(key + "_DockWidth", dockWidth);
+        }
     }
 
     void SetCursor(Cursor cursor) override {
@@ -1099,7 +1273,7 @@ public:
             default: ssassert(false, "Unexpected cursor");
         }
 
-        auto gdkWindow = gtkWindow.get_gl_widget().get_window();
+        auto gdkWindow = content.get_gl_widget().get_window();
         if(gdkWindow) {
             gdkWindow->set_cursor(Gdk::Cursor::create(gdkWindow->get_display(), cursor_name.c_str()));
 //        gdkWindow->get_display()
@@ -1108,54 +1282,69 @@ public:
 
     void SetTooltip(const std::string &text, double x, double y,
                     double width, double height) override {
-        gtkWindow.set_tooltip(text, { (int)x, (int)y, (int)width, (int)height });
+        content.set_tooltip(text, { (int)x, (int)y, (int)width, (int)height });
     }
 
     bool IsEditorVisible() override {
-        return gtkWindow.get_editor_overlay().is_editing();
+        return content.get_editor_overlay().is_editing();
     }
 
     void ShowEditor(double x, double y, double fontHeight, double minWidth,
                     bool isMonospace, const std::string &text) override {
-        gtkWindow.get_editor_overlay().start_editing(
+        content.get_editor_overlay().start_editing(
             (int)x, (int)y, (int)fontHeight, (int)minWidth, isMonospace, text);
     }
 
     void HideEditor() override {
-        gtkWindow.get_editor_overlay().stop_editing();
+        content.get_editor_overlay().stop_editing();
     }
 
     void SetScrollbarVisible(bool visible) override {
         if(visible) {
-            gtkWindow.get_scrollbar().show();
+            content.get_scrollbar().show();
         } else {
-            gtkWindow.get_scrollbar().hide();
+            content.get_scrollbar().hide();
         }
     }
 
     void ConfigureScrollbar(double min, double max, double pageSize) override {
-        auto adjustment = gtkWindow.get_scrollbar().get_adjustment();
+        auto adjustment = content.get_scrollbar().get_adjustment();
         adjustment->configure(adjustment->get_value(), min, max, 1, 4, pageSize);
     }
 
     double GetScrollbarPosition() override {
-        return gtkWindow.get_scrollbar().get_adjustment()->get_value();
+        return content.get_scrollbar().get_adjustment()->get_value();
     }
 
     void SetScrollbarPosition(double pos) override {
-        return gtkWindow.get_scrollbar().get_adjustment()->set_value(pos);
+        return content.get_scrollbar().get_adjustment()->set_value(pos);
     }
 
     void Invalidate() override {
-        gtkWindow.get_gl_widget().queue_render();
+        content.get_gl_widget().queue_render();
+    }
+
+protected:
+    int pendingRightWidth = 0;
+
+    bool OnInnerPanedTick(const Glib::RefPtr<Gdk::FrameClock> &clock) {
+        if(pendingRightWidth <= 0) return false;
+        int total = innerPaned.get_allocated_width();
+        if(total <= 1) return true;     // not laid out yet, try next frame
+        innerPaned.set_position(max(0, total - pendingRightWidth));
+        pendingRightWidth = 0;
+        return false;
     }
 };
 
 WindowRef CreateWindow(Window::Kind kind, WindowRef parentWindow) {
     auto window = std::make_shared<WindowImplGtk>(kind);
     if(parentWindow) {
-        window->gtkWindow.set_transient_for(
-            std::static_pointer_cast<WindowImplGtk>(parentWindow)->gtkWindow);
+        auto parent = std::static_pointer_cast<WindowImplGtk>(parentWindow);
+        window->gtkWindow.set_transient_for(parent->gtkWindow);
+        if(kind == Window::Kind::TOOL) {
+            window->dockParent = parent;
+        }
     }
     return window;
 }
@@ -1388,7 +1577,7 @@ public:
 
 MessageDialogRef CreateMessageDialog(WindowRef parentWindow) {
     return std::make_shared<MessageDialogImplGtk>(
-                std::static_pointer_cast<WindowImplGtk>(parentWindow)->gtkWindow);
+                std::static_pointer_cast<WindowImplGtk>(parentWindow)->TopLevel()->gtkWindow);
 }
 
 //-----------------------------------------------------------------------------
@@ -1582,12 +1771,14 @@ public:
 #endif
 
 FileDialogRef CreateOpenFileDialog(WindowRef parentWindow) {
-    Gtk::Window &gtkParent = std::static_pointer_cast<WindowImplGtk>(parentWindow)->gtkWindow;
+    Gtk::Window &gtkParent =
+        std::static_pointer_cast<WindowImplGtk>(parentWindow)->TopLevel()->gtkWindow;
     return std::make_shared<FILE_DIALOG_IMPL>(gtkParent, /*isSave=*/false);
 }
 
 FileDialogRef CreateSaveFileDialog(WindowRef parentWindow) {
-    Gtk::Window &gtkParent = std::static_pointer_cast<WindowImplGtk>(parentWindow)->gtkWindow;
+    Gtk::Window &gtkParent =
+        std::static_pointer_cast<WindowImplGtk>(parentWindow)->TopLevel()->gtkWindow;
     return std::make_shared<FILE_DIALOG_IMPL>(gtkParent, /*isSave=*/true);
 }
 

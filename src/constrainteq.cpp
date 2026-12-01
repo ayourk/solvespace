@@ -11,6 +11,45 @@ namespace SolveSpace {
 
 const hConstraint ConstraintBase::NO_CONSTRAINT = { 0 };
 
+// [HobbyCAD] The first and second derivatives of a cubic Bezier at one end,
+// in the curve's forward direction: C'(1) and C''(1) at the finish, C'(0)
+// and C''(0) at the start. The entity's accessors give P3 - P2 and
+// P3 - 2 P2 + P1 (and their mirrors at the start), which are C'/3 and C''/6;
+// a curvature (C' x C'').n / |C'|^3 built from them directly is 1.5 times the
+// true one. 3.3hc's SLVS_C_CURVATURE set that, and its curvature-continuous
+// constraint compared it with an arc's true curvature.
+static void CubicEndDerivatives(EntityBase *c, bool finish,
+                                ExprVector *d1, ExprVector *d2) {
+    ExprVector t = finish ? c->CubicGetFinishTangentExprs()
+                          : c->CubicGetStartTangentExprs().ScaledBy(Expr::From(-1.0));
+    ExprVector s = finish ? c->CubicGetFinishSecondDerivExprs()
+                          : c->CubicGetStartSecondDerivExprs();
+    *d1 = t.ScaledBy(Expr::From(3.0));
+    *d2 = s.ScaledBy(Expr::From(6.0));
+}
+
+// [HobbyCAD] The length of an arc: its radius times its sweep. The sweep is
+// the finish point's polar angle in a frame whose x axis points at the
+// start, taken as pi + atan2(-y, -x), which covers (0, 2 pi] with one
+// formula. It was one of three (acos, pi - asin, 2 pi - acos), chosen from
+// the arc's sweep when the equation was written, so a solve that carried
+// the sweep across 135 or 225 degrees kept the wrong one and reported the
+// arc solved at the wrong length until the next solve (#1378). -y is
+// written 0 - y so an exact zero stays positive: a full circle (finish on
+// the start) keeps its 2 pi.
+static Expr *ArcLengthExpr(Sketch *sketch, EntityBase *arc) {
+    ExprVector c = sketch->GetEntity(arc->point[0])->PointGetExprs(),
+               s = sketch->GetEntity(arc->point[1])->PointGetExprs(),
+               f = sketch->GetEntity(arc->point[2])->PointGetExprs();
+    ExprVector cs = s.Minus(c), cf = f.Minus(c);
+    ExprVector n = arc->Normal()->NormalExprsN();
+    ExprVector u = cs.WithMagnitude(Expr::From(1.0));
+    ExprVector v = n.Cross(u);
+    Expr *x = cf.Dot(u), *y = cf.Dot(v);
+    Expr *sweep = Expr::From(PI)->Plus((Expr::From(0.0)->Minus(y))->Atan2(x->Negate()));
+    return cf.Magnitude()->Times(sweep);
+}
+
 bool ConstraintBase::HasLabel() const {
     switch(type) {
         case Type::PT_LINE_DISTANCE:
@@ -31,6 +70,7 @@ bool ConstraintBase::HasLabel() const {
         case Type::CURVATURE_RATIONAL:
         case Type::TANGENT_ANGLE_RATIONAL:
         case Type::COMMENT:
+        case Type::RELATION:
             return true;
 
         default:
@@ -68,6 +108,7 @@ bool ConstraintBase::IsProjectible() const {
         case Type::PERPENDICULAR:
         case Type::WHERE_DRAGGED:
         case Type::COMMENT:
+        case Type::RELATION:
             return true;
 
         case Type::PT_PLANE_DISTANCE:
@@ -103,13 +144,13 @@ ExprVector ConstraintBase::VectorsParallel3d(ExprVector a, ExprVector b, hParam 
     return a.Minus(b.ScaledBy(Expr::From(p)));
 }
 
-Expr *ConstraintBase::PointLineDistance(hEntity wrkpl, hEntity hpt, hEntity hln)
+Expr *ConstraintBase::PointLineDistance(Sketch *sketch, hEntity wrkpl, hEntity hpt, hEntity hln)
 {
-    EntityBase *ln = SK.GetEntity(hln);
-    EntityBase *a = SK.GetEntity(ln->point[0]);
-    EntityBase *b = SK.GetEntity(ln->point[1]);
+    EntityBase *ln = sketch->GetEntity(hln);
+    EntityBase *a = sketch->GetEntity(ln->point[0]);
+    EntityBase *b = sketch->GetEntity(ln->point[1]);
 
-    EntityBase *p = SK.GetEntity(hpt);
+    EntityBase *p = sketch->GetEntity(hpt);
 
     if(wrkpl == EntityBase::FREE_IN_3D) {
         ExprVector ep = p->PointGetExprs();
@@ -140,16 +181,16 @@ Expr *ConstraintBase::PointLineDistance(hEntity wrkpl, hEntity hpt, hEntity hln)
     }
 }
 
-Expr *ConstraintBase::PointPlaneDistance(ExprVector p, hEntity hpl) {
+Expr *ConstraintBase::PointPlaneDistance(Sketch *sketch, ExprVector p, hEntity hpl) {
     ExprVector n;
     Expr *d;
-    SK.GetEntity(hpl)->WorkplaneGetPlaneExprs(&n, &d);
+    sketch->GetEntity(hpl)->WorkplaneGetPlaneExprs(&n, &d);
     return (p.Dot(n))->Minus(d);
 }
 
-Expr *ConstraintBase::Distance(hEntity wrkpl, hEntity hpa, hEntity hpb) {
-    EntityBase *pa = SK.GetEntity(hpa);
-    EntityBase *pb = SK.GetEntity(hpb);
+Expr *ConstraintBase::Distance(Sketch *sketch, hEntity wrkpl, hEntity hpa, hEntity hpb) {
+    EntityBase *pa = sketch->GetEntity(hpa);
+    EntityBase *pb = sketch->GetEntity(hpb);
     ssassert(pa->IsPoint() && pb->IsPoint(),
              "Expected two points to measure projected distance between");
 
@@ -179,14 +220,14 @@ Expr *ConstraintBase::Distance(hEntity wrkpl, hEntity hpa, hEntity hpb) {
 // Return the cosine of the angle between two vectors. If a workplane is
 // specified, then it's the cosine of their projections into that workplane.
 //-----------------------------------------------------------------------------
-Expr *ConstraintBase::DirectionCosine(hEntity wrkpl,
+Expr *ConstraintBase::DirectionCosine(Sketch *sketch, hEntity wrkpl,
                                       ExprVector ae, ExprVector be)
 {
     if(wrkpl == EntityBase::FREE_IN_3D) {
         Expr *mags = (ae.Magnitude())->Times(be.Magnitude());
         return (ae.Dot(be))->Div(mags);
     } else {
-        EntityBase *w = SK.GetEntity(wrkpl);
+        EntityBase *w = sketch->GetEntity(wrkpl);
         ExprVector u = w->Normal()->NormalExprsU();
         ExprVector v = w->Normal()->NormalExprsV();
         Expr *ua = u.Dot(ae);
@@ -200,10 +241,10 @@ Expr *ConstraintBase::DirectionCosine(hEntity wrkpl,
     }
 }
 
-ExprVector ConstraintBase::PointInThreeSpace(hEntity workplane,
+ExprVector ConstraintBase::PointInThreeSpace(Sketch *sketch, hEntity workplane,
                                              Expr *u, Expr *v)
 {
-    EntityBase *w = SK.GetEntity(workplane);
+    EntityBase *w = sketch->GetEntity(workplane);
 
     ExprVector ub = w->Normal()->NormalExprsU();
     ExprVector vb = w->Normal()->NormalExprsV();
@@ -212,7 +253,7 @@ ExprVector ConstraintBase::PointInThreeSpace(hEntity workplane,
     return (ub.ScaledBy(u)).Plus(vb.ScaledBy(v)).Plus(ob);
 }
 
-void ConstraintBase::ModifyToSatisfy() {
+void ConstraintBase::ModifyToSatisfy(Sketch *sketch) {
     if(type == Type::TANGENT_ANGLE) {
         // [HobbyCAD 0015] Seed valA to the current directed tangent angle
         // (degrees, 0-360) measured in the workplane from its U axis.
@@ -260,16 +301,16 @@ void ConstraintBase::ModifyToSatisfy() {
         Vector b = SK.GetEntity(entityB)->VectorGetNum();
         if(other) a = a.ScaledBy(-1);
         if(workplane != EntityBase::FREE_IN_3D) {
-            a = a.ProjectVectorInto(workplane);
-            b = b.ProjectVectorInto(workplane);
+            a = a.ProjectVectorInto(sketch->GetEntity(workplane));
+            b = b.ProjectVectorInto(sketch->GetEntity(workplane));
         }
         double c = (a.Dot(b))/(a.Magnitude() * b.Magnitude());
         valA = acos(c)*180/PI;
     } else if(type == Type::PT_ON_LINE) {
-        EntityBase *eln = SK.GetEntity(entityA);
-        EntityBase *ea = SK.GetEntity(eln->point[0]);
-        EntityBase *eb = SK.GetEntity(eln->point[1]);
-        EntityBase *ep = SK.GetEntity(ptA);
+        EntityBase *eln = sketch->GetEntity(entityA);
+        EntityBase *ea = sketch->GetEntity(eln->point[0]);
+        EntityBase *eb = sketch->GetEntity(eln->point[1]);
+        EntityBase *ep = sketch->GetEntity(ptA);
         ExprVector exp = ep->PointGetExprsInWorkplane(workplane);
         ExprVector exa = ea->PointGetExprsInWorkplane(workplane);
         ExprVector exb = eb->PointGetExprsInWorkplane(workplane);
@@ -294,14 +335,59 @@ void ConstraintBase::ModifyToSatisfy() {
         // that means no extra work.
         IdList<Equation,hEquation> l = {};
         // Generate the equations even if this is a reference dimension
-        GenerateEquations(&l, /*forReference=*/true);
+        GenerateEquations(sketch, &l, /*forReference=*/true);
         ssassert(l.n == 1, "Expected constraint to generate a single equation");
 
         // These equations are written in the form f(...) - d = 0, where
         // d is the value of the valA.
-        valA += (l[0].e)->Eval();
+        valA += sketch->Evaluate(l[0].e);
 
         l.Clear();
+    }
+}
+
+Expr *ConstraintBase::ParseRelation(const std::string &text, const ParamNames *names,
+                                    std::string *error, int *namesUsed) {
+    // The '=' isn't an operator in expressions, so split the text at it.
+    size_t eq = text.find('=');
+    if(eq == std::string::npos || eq != text.rfind('=')) {
+        *error = "A relation must have exactly one '='";
+        return NULL;
+    }
+    std::string left = text.substr(0, eq), right = text.substr(eq + 1);
+    if(left.find_first_not_of(" ") == std::string::npos ||
+       right.find_first_not_of(" ") == std::string::npos) {
+        *error = "A relation must have an expression on each side of the '='";
+        return NULL;
+    }
+
+    int usedLeft = 0, usedRight = 0;
+    Expr *l = Expr::Parse(left, error, names, &usedLeft);
+    if(l == NULL) return NULL;
+    Expr *r = Expr::Parse(right, error, names, &usedRight);
+    if(r == NULL) return NULL;
+
+    if(namesUsed != NULL) *namesUsed = usedLeft + usedRight;
+    return l->Minus(r);
+}
+
+Expr *ConstraintBase::ParseExpression(Sketch *sketch) const {
+    const Group *g = sketch->group.FindByIdNoOops(group);
+    if(g == NULL) return NULL;
+
+    std::string error;
+    if(type == Type::RELATION) {
+        return ParseRelation(expression, &g->paramNames, &error);
+    }
+    return Expr::Parse(expression, &error, &g->paramNames);
+}
+
+void ConstraintBase::UpdateValueFromExpression(Sketch *sketch) {
+    // A relation has no value
+    if(!HasExpression() || type == Type::RELATION) return;
+
+    if(Expr *e = ParseExpression(sketch)) {
+        valA = sketch->Evaluate(e) * exprScale;
     }
 }
 
@@ -349,7 +435,7 @@ void ConstraintBase::Generate(ParamList *l) {
             Param p = {};
             valP = h.param(0);
             p.h = valP;
-            double d = Distance(workplane, ptA, ptB)->Eval();
+            double d = Distance(&SK, workplane, ptA, ptB)->Eval();
             double diff = (type == Type::PT_PT_DISTANCE_MIN) ? (d - valA) : (valA - d);
             p.val = (diff > 0) ? sqrt(diff) : 0.1;
             l->Add(&p);
@@ -361,36 +447,59 @@ void ConstraintBase::Generate(ParamList *l) {
     }
 }
 
-void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
+void ConstraintBase::GenerateEquations(Sketch *sketch, IdList<Equation,hEquation> *l,
                                        bool forReference) const {
     if(reference && !forReference) return;
 
-    Expr *exA = Expr::From(valA);
+    // A relation is one equation, left - right = 0; a new one, with no
+    // text yet, has none. If a name in it isn't defined, the solve reports it.
+    if(type == Type::RELATION) {
+        if(!HasExpression()) return;
+        if(Expr *e = ParseExpression(sketch)) {
+            AddEq(l, e, 0);
+        }
+        return;
+    }
+
+    // The value of the dimension. A reference dimension is measured into
+    // valA (by ModifyToSatisfy), so it doesn't use the expression.
+    Expr *exA;
+    if(HasExpression() && !forReference) {
+        Expr *e = ParseExpression(sketch);
+        if(e == NULL) {
+            // A name in the expression isn't defined. Generate nothing; the
+            // solve reports the constraint, rather than failing to converge.
+            return;
+        }
+        exA = e->Times(Expr::From(exprScale));
+    } else {
+        exA = Expr::From(valA);
+    }
     switch(type) {
         case Type::PT_PT_DISTANCE:
-            AddEq(l, Distance(workplane, ptA, ptB)->Minus(exA), 0);
+            AddEq(l, Distance(sketch, workplane, ptA, ptB)->Minus(exA), 0);
             return;
 
         case Type::PT_PT_DISTANCE_MIN: {
             // d >= valA:  d - valA - slack^2 = 0   (0xSeren)
             Expr *slack = Expr::From(valP);
-            AddEq(l, Distance(workplane, ptA, ptB)->Minus(exA)->Minus(slack->Square()), 0);
+            AddEq(l, Distance(sketch, workplane, ptA, ptB)->Minus(exA)->Minus(slack->Square()), 0);
             return;
         }
 
         case Type::PT_PT_DISTANCE_MAX: {
             // d <= valA:  valA - d - slack^2 = 0   (0xSeren)
             Expr *slack = Expr::From(valP);
-            AddEq(l, exA->Minus(Distance(workplane, ptA, ptB))->Minus(slack->Square()), 0);
+            AddEq(l, exA->Minus(Distance(sketch, workplane, ptA, ptB))->Minus(slack->Square()), 0);
             return;
         }
 
         case Type::PROJ_PT_DISTANCE: {
-            ExprVector pA = SK.GetEntity(ptA)->PointGetExprs(),
-                       pB = SK.GetEntity(ptB)->PointGetExprs(),
+            ExprVector pA = sketch->GetEntity(ptA)->PointGetExprs(),
+                       pB = sketch->GetEntity(ptB)->PointGetExprs(),
                        dp = pB.Minus(pA);
 
-            ExprVector pp = SK.GetEntity(entityA)->VectorGetExprs();
+            ExprVector pp = sketch->GetEntity(entityA)->VectorGetExprs();
             pp = pp.WithMagnitude(Expr::From(1.0));
 
             AddEq(l, (dp.Dot(pp))->Minus(exA), 0);
@@ -399,18 +508,18 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
 
         case Type::PT_LINE_DISTANCE:
             AddEq(l,
-                PointLineDistance(workplane, ptA, entityA)->Minus(exA), 0);
+                PointLineDistance(sketch, workplane, ptA, entityA)->Minus(exA), 0);
             return;
 
         case Type::PT_PLANE_DISTANCE: {
-            ExprVector pt = SK.GetEntity(ptA)->PointGetExprs();
-            AddEq(l, (PointPlaneDistance(pt, entityA))->Minus(exA), 0);
+            ExprVector pt = sketch->GetEntity(ptA)->PointGetExprs();
+            AddEq(l, (PointPlaneDistance(sketch, pt, entityA))->Minus(exA), 0);
             return;
         }
 
         case Type::PT_FACE_DISTANCE: {
-            ExprVector pt = SK.GetEntity(ptA)->PointGetExprs();
-            EntityBase *f = SK.GetEntity(entityA);
+            ExprVector pt = sketch->GetEntity(ptA)->PointGetExprs();
+            EntityBase *f = sketch->GetEntity(entityA);
             ExprVector p0 = f->FaceGetPointExprs();
             ExprVector n = f->FaceGetNormalExprs();
             AddEq(l, (pt.Minus(p0)).Dot(n)->Minus(exA), 0);
@@ -418,269 +527,99 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
         }
 
         case Type::EQUAL_LENGTH_LINES: {
-            EntityBase *a = SK.GetEntity(entityA);
-            EntityBase *b = SK.GetEntity(entityB);
-            AddEq(l, Distance(workplane, a->point[0], a->point[1])->Minus(
-                     Distance(workplane, b->point[0], b->point[1])), 0);
+            EntityBase *a = sketch->GetEntity(entityA);
+            EntityBase *b = sketch->GetEntity(entityB);
+            AddEq(l, Distance(sketch, workplane, a->point[0], a->point[1])->Minus(
+                     Distance(sketch, workplane, b->point[0], b->point[1])), 0);
             return;
         }
 
         // These work on distance squared, since the pt-line distances are
         // signed, and we want the absolute value.
         case Type::EQ_LEN_PT_LINE_D: {
-            EntityBase *forLen = SK.GetEntity(entityA);
-            Expr *d1 = Distance(workplane, forLen->point[0], forLen->point[1]);
-            Expr *d2 = PointLineDistance(workplane, ptA, entityB);
+            EntityBase *forLen = sketch->GetEntity(entityA);
+            Expr *d1 = Distance(sketch, workplane, forLen->point[0], forLen->point[1]);
+            Expr *d2 = PointLineDistance(sketch, workplane, ptA, entityB);
             AddEq(l, (d1->Square())->Minus(d2->Square()), 0);
             return;
         }
         case Type::EQ_PT_LN_DISTANCES: {
-            Expr *d1 = PointLineDistance(workplane, ptA, entityA);
-            Expr *d2 = PointLineDistance(workplane, ptB, entityB);
+            Expr *d1 = PointLineDistance(sketch, workplane, ptA, entityA);
+            Expr *d2 = PointLineDistance(sketch, workplane, ptB, entityB);
             AddEq(l, (d1->Square())->Minus(d2->Square()), 0);
             return;
         }
 
         case Type::LENGTH_RATIO: {
-            EntityBase *a = SK.GetEntity(entityA);
-            EntityBase *b = SK.GetEntity(entityB);
-            Expr *la = Distance(workplane, a->point[0], a->point[1]);
-            Expr *lb = Distance(workplane, b->point[0], b->point[1]);
+            EntityBase *a = sketch->GetEntity(entityA);
+            EntityBase *b = sketch->GetEntity(entityB);
+            Expr *la = Distance(sketch, workplane, a->point[0], a->point[1]);
+            Expr *lb = Distance(sketch, workplane, b->point[0], b->point[1]);
             AddEq(l, (la->Div(lb))->Minus(exA), 0);
             return;
         }
         
         case Type::ARC_ARC_LEN_RATIO: {
-            EntityBase *arc1  = SK.GetEntity(entityA),
-                       *arc2  = SK.GetEntity(entityB);
+            EntityBase *arc1  = sketch->GetEntity(entityA),
+                       *arc2  = sketch->GetEntity(entityB);
 
-            // And get the arc1 radius, and the cosine of its angle
-            EntityBase *ao1 = SK.GetEntity(arc1->point[0]),
-                       *as1 = SK.GetEntity(arc1->point[1]),
-                       *af1 = SK.GetEntity(arc1->point[2]);
-
-            ExprVector aos1 = (as1->PointGetExprs()).Minus(ao1->PointGetExprs()),
-                       aof1 = (af1->PointGetExprs()).Minus(ao1->PointGetExprs());
-            Expr *r1 = aof1.Magnitude();
-
-            ExprVector n1 = arc1->Normal()->NormalExprsN();
-            ExprVector u1 = aos1.WithMagnitude(Expr::From(1.0));
-            ExprVector v1 = n1.Cross(u1);
-            // so in our new csys, we start at (1, 0, 0)
-            Expr *costheta1 = aof1.Dot(u1)->Div(r1);
-            Expr *sintheta1 = aof1.Dot(v1)->Div(r1);
-
-            double thetas1, thetaf1, dtheta1;
-            arc1->ArcGetAngles(&thetas1, &thetaf1, &dtheta1);
-            Expr *theta1;
-            if(dtheta1 < 3*PI/4) {
-                theta1 = costheta1->ACos();
-            } else if(dtheta1 < 5*PI/4) {
-                // As the angle crosses pi, cos theta1 is not invertible;
-                // so use the sine to stop blowing up
-                theta1 = Expr::From(PI)->Minus(sintheta1->ASin());
-            } else {
-                theta1 = (Expr::From(2*PI))->Minus(costheta1->ACos());
-            }
+            Expr *arclen1 = ArcLengthExpr(sketch, arc1);
             
-            // And get the arc2 radius, and the cosine of its angle
-            EntityBase *ao2 = SK.GetEntity(arc2->point[0]),
-                       *as2 = SK.GetEntity(arc2->point[1]),
-                       *af2 = SK.GetEntity(arc2->point[2]);
-
-            ExprVector aos2 = (as2->PointGetExprs()).Minus(ao2->PointGetExprs()),
-                       aof2 = (af2->PointGetExprs()).Minus(ao2->PointGetExprs());
-            Expr *r2 = aof2.Magnitude();
-
-            ExprVector n2 = arc2->Normal()->NormalExprsN();
-            ExprVector u2 = aos2.WithMagnitude(Expr::From(1.0));
-            ExprVector v2 = n2.Cross(u2);
-            // so in our new csys, we start at (1, 0, 0)
-            Expr *costheta2 = aof2.Dot(u2)->Div(r2);
-            Expr *sintheta2 = aof2.Dot(v2)->Div(r2);
-
-            double thetas2, thetaf2, dtheta2;
-            arc2->ArcGetAngles(&thetas2, &thetaf2, &dtheta2);
-            Expr *theta2;
-            if(dtheta2 < 3*PI/4) {
-                theta2 = costheta2->ACos();
-            } else if(dtheta2 < 5*PI/4) {
-                // As the angle crosses pi, cos theta2 is not invertible;
-                // so use the sine to stop blowing up
-                theta2 = Expr::From(PI)->Minus(sintheta2->ASin());
-            } else {
-                theta2 = (Expr::From(2*PI))->Minus(costheta2->ACos());
-            }
+            Expr *arclen2 = ArcLengthExpr(sketch, arc2);
             // And write the equation; (r1*theta1) / ( r2*theta2) = some ratio
-            AddEq(l, (r1->Times(theta1))->Div(r2->Times(theta2))->Minus(exA), 0);
+            AddEq(l, arclen1->Div(arclen2)->Minus(exA), 0);
             return;
         }
         
         case Type::ARC_LINE_LEN_RATIO: {
-            EntityBase *line   = SK.GetEntity(entityA),
-                       *arc1   = SK.GetEntity(entityB);
+            EntityBase *line   = sketch->GetEntity(entityA),
+                       *arc1   = sketch->GetEntity(entityB);
              
-            Expr *ll = Distance(workplane, line->point[0], line->point[1]);
+            Expr *ll = Distance(sketch, workplane, line->point[0], line->point[1]);
                
-            // And get the arc1 radius, and the cosine of its angle
-            EntityBase *ao1 = SK.GetEntity(arc1->point[0]),
-                       *as1 = SK.GetEntity(arc1->point[1]),
-                       *af1 = SK.GetEntity(arc1->point[2]);
-
-            ExprVector aos1 = (as1->PointGetExprs()).Minus(ao1->PointGetExprs()),
-                       aof1 = (af1->PointGetExprs()).Minus(ao1->PointGetExprs());
-            Expr *r1 = aof1.Magnitude();
-            ExprVector n1 = arc1->Normal()->NormalExprsN();
-            ExprVector u1 = aos1.WithMagnitude(Expr::From(1.0));
-            ExprVector v1 = n1.Cross(u1);
-            // so in our new csys, we start at (1, 0, 0)
-            Expr *costheta1 = aof1.Dot(u1)->Div(r1);
-            Expr *sintheta1 = aof1.Dot(v1)->Div(r1);
-
-            double thetas1, thetaf1, dtheta1;
-            arc1->ArcGetAngles(&thetas1, &thetaf1, &dtheta1);
-            Expr *theta1;
-            if(dtheta1 < 3*PI/4) {
-                theta1 = costheta1->ACos();
-            } else if(dtheta1 < 5*PI/4) {
-                // As the angle crosses pi, cos theta1 is not invertible;
-                // so use the sine to stop blowing up
-                theta1 = Expr::From(PI)->Minus(sintheta1->ASin());
-            } else {
-                theta1 = (Expr::From(2*PI))->Minus(costheta1->ACos());
-            }
+            Expr *arclen1 = ArcLengthExpr(sketch, arc1);
             // And write the equation; (r1*theta1) / ( length) = some ratio
-            AddEq(l, (r1->Times(theta1))->Div(ll)->Minus(exA), 0);
+            AddEq(l, arclen1->Div(ll)->Minus(exA), 0);
             return;
         }
 
         case Type::LENGTH_DIFFERENCE: {
-            EntityBase *a = SK.GetEntity(entityA);
-            EntityBase *b = SK.GetEntity(entityB);
-            Expr *la = Distance(workplane, a->point[0], a->point[1]);
-            Expr *lb = Distance(workplane, b->point[0], b->point[1]);
+            EntityBase *a = sketch->GetEntity(entityA);
+            EntityBase *b = sketch->GetEntity(entityB);
+            Expr *la = Distance(sketch, workplane, a->point[0], a->point[1]);
+            Expr *lb = Distance(sketch, workplane, b->point[0], b->point[1]);
             AddEq(l, (la->Minus(lb))->Minus(exA), 0);
             return;
         }
         
         case Type::ARC_ARC_DIFFERENCE: {
-            EntityBase *arc1  = SK.GetEntity(entityA),
-                       *arc2  = SK.GetEntity(entityB);
+            EntityBase *arc1  = sketch->GetEntity(entityA),
+                       *arc2  = sketch->GetEntity(entityB);
 
-            // And get the arc1 radius, and the cosine of its angle
-            EntityBase *ao1 = SK.GetEntity(arc1->point[0]),
-                       *as1 = SK.GetEntity(arc1->point[1]),
-                       *af1 = SK.GetEntity(arc1->point[2]);
-
-            ExprVector aos1 = (as1->PointGetExprs()).Minus(ao1->PointGetExprs()),
-                       aof1 = (af1->PointGetExprs()).Minus(ao1->PointGetExprs());
-            Expr *r1 = aof1.Magnitude();
-
-            ExprVector n1 = arc1->Normal()->NormalExprsN();
-            ExprVector u1 = aos1.WithMagnitude(Expr::From(1.0));
-            ExprVector v1 = n1.Cross(u1);
-            // so in our new csys, we start at (1, 0, 0)
-            Expr *costheta1 = aof1.Dot(u1)->Div(r1);
-            Expr *sintheta1 = aof1.Dot(v1)->Div(r1);
-
-            double thetas1, thetaf1, dtheta1;
-            arc1->ArcGetAngles(&thetas1, &thetaf1, &dtheta1);
-            Expr *theta1;
-            if(dtheta1 < 3*PI/4) {
-                theta1 = costheta1->ACos();
-            } else if(dtheta1 < 5*PI/4) {
-                // As the angle crosses pi, cos theta1 is not invertible;
-                // so use the sine to stop blowing up
-                theta1 = Expr::From(PI)->Minus(sintheta1->ASin());
-            } else {
-                theta1 = (Expr::From(2*PI))->Minus(costheta1->ACos());
-            }
+            Expr *arclen1 = ArcLengthExpr(sketch, arc1);
             
-            // And get the arc2 radius, and the cosine of its angle
-            EntityBase *ao2 = SK.GetEntity(arc2->point[0]),
-                       *as2 = SK.GetEntity(arc2->point[1]),
-                       *af2 = SK.GetEntity(arc2->point[2]);
-
-            ExprVector aos2 = (as2->PointGetExprs()).Minus(ao2->PointGetExprs()),
-                       aof2 = (af2->PointGetExprs()).Minus(ao2->PointGetExprs());
-            Expr *r2 = aof2.Magnitude();
-
-            ExprVector n2 = arc2->Normal()->NormalExprsN();
-            ExprVector u2 = aos2.WithMagnitude(Expr::From(1.0));
-            ExprVector v2 = n2.Cross(u2);
-            // so in our new csys, we start at (1, 0, 0)
-            Expr *costheta2 = aof2.Dot(u2)->Div(r2);
-            Expr *sintheta2 = aof2.Dot(v2)->Div(r2);
-
-            double thetas2, thetaf2, dtheta2;
-            arc2->ArcGetAngles(&thetas2, &thetaf2, &dtheta2);
-            Expr *theta2;
-            if(dtheta2 < 3*PI/4) {
-                theta2 = costheta2->ACos();
-            } else if(dtheta2 < 5*PI/4) {
-                // As the angle crosses pi, cos theta2 is not invertible;
-                // so use the sine to stop blowing up
-                theta2 = Expr::From(PI)->Minus(sintheta2->ASin());
-            } else {
-                theta2 = (Expr::From(2*PI))->Minus(costheta2->ACos());
-            }
+            Expr *arclen2 = ArcLengthExpr(sketch, arc2);
             // And write the equation; (r1*theta1) - ( r2*theta2) = some difference
-            AddEq(l, (r1->Times(theta1))->Minus(r2->Times(theta2))->Minus(exA), 0);
+            AddEq(l, arclen1->Minus(arclen2)->Minus(exA), 0);
             return;
         }
         
         case Type::ARC_LINE_DIFFERENCE: {
-            EntityBase *line   = SK.GetEntity(entityA),
-                       *arc1   = SK.GetEntity(entityB);
+            EntityBase *line   = sketch->GetEntity(entityA),
+                       *arc1   = sketch->GetEntity(entityB);
              
-            Expr *ll = Distance(workplane, line->point[0], line->point[1]);
+            Expr *ll = Distance(sketch, workplane, line->point[0], line->point[1]);
                
-            // And get the arc1 radius, and the cosine of its angle
-            EntityBase *ao1 = SK.GetEntity(arc1->point[0]),
-                       *as1 = SK.GetEntity(arc1->point[1]),
-                       *af1 = SK.GetEntity(arc1->point[2]);
-
-            ExprVector aos1 = (as1->PointGetExprs()).Minus(ao1->PointGetExprs()),
-                       aof1 = (af1->PointGetExprs()).Minus(ao1->PointGetExprs());
-            Expr *r1 = aof1.Magnitude();
-            ExprVector n1 = arc1->Normal()->NormalExprsN();
-            ExprVector u1 = aos1.WithMagnitude(Expr::From(1.0));
-            ExprVector v1 = n1.Cross(u1);
-            // so in our new csys, we start at (1, 0, 0)
-            Expr *costheta1 = aof1.Dot(u1)->Div(r1);
-            Expr *sintheta1 = aof1.Dot(v1)->Div(r1);
-
-            double thetas1, thetaf1, dtheta1;
-            arc1->ArcGetAngles(&thetas1, &thetaf1, &dtheta1);
-            Expr *theta1;
-            if(dtheta1 < 3*PI/4) {
-                theta1 = costheta1->ACos();
-            } else if(dtheta1 < 5*PI/4) {
-                // As the angle crosses pi, cos theta1 is not invertible;
-                // so use the sine to stop blowing up
-                theta1 = Expr::From(PI)->Minus(sintheta1->ASin());
-            } else {
-                theta1 = (Expr::From(2*PI))->Minus(costheta1->ACos());
-            }
+            Expr *arclen1 = ArcLengthExpr(sketch, arc1);
             // And write the equation; (r1*theta1) - ( length) = some difference
-            AddEq(l, (r1->Times(theta1))->Minus(ll)->Minus(exA), 0);
+            AddEq(l, arclen1->Minus(ll)->Minus(exA), 0);
             return;
         }
         
         case Type::DIAMETER: {
-            EntityBase *circle = SK.GetEntity(entityA);
+            EntityBase *circle = sketch->GetEntity(entityA);
             Expr *r = circle->CircleGetRadiusExpr();
             AddEq(l, (r->Times(Expr::From(2)))->Minus(exA), 0);
-            return;
-        }
-
-        case Type::CIRCLE_LINE_TANGENT: {
-            // Circle/arc tangent to a line: distance from the center to the
-            // line equals the radius. Squared to avoid the sign. (issue #1492, @ruevs)
-            EntityBase *circle = SK.GetEntity(entityA);
-            Expr *radius = circle->CircleGetRadiusExpr();
-            Expr *d = PointLineDistance(workplane, circle->point[0], entityB);
-            AddEq(l, d->Square()->Minus(radius->Square()), 0);
             return;
         }
 
@@ -728,59 +667,32 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
         }
 
         case Type::EQUAL_RADIUS: {
-            EntityBase *c1 = SK.GetEntity(entityA);
-            EntityBase *c2 = SK.GetEntity(entityB);
+            EntityBase *c1 = sketch->GetEntity(entityA);
+            EntityBase *c2 = sketch->GetEntity(entityB);
             AddEq(l, (c1->CircleGetRadiusExpr())->Minus(
                       c2->CircleGetRadiusExpr()), 0);
             return;
         }
 
         case Type::EQUAL_LINE_ARC_LEN: {
-            EntityBase *line = SK.GetEntity(entityA),
-                       *arc  = SK.GetEntity(entityB);
+            EntityBase *line = sketch->GetEntity(entityA),
+                       *arc  = sketch->GetEntity(entityB);
 
             // Get the line length
-            ExprVector l0 = SK.GetEntity(line->point[0])->PointGetExprs(),
-                       l1 = SK.GetEntity(line->point[1])->PointGetExprs();
+            ExprVector l0 = sketch->GetEntity(line->point[0])->PointGetExprs(),
+                       l1 = sketch->GetEntity(line->point[1])->PointGetExprs();
             Expr *ll = (l1.Minus(l0)).Magnitude();
 
-            // And get the arc radius, and the cosine of its angle
-            EntityBase *ao = SK.GetEntity(arc->point[0]),
-                       *as = SK.GetEntity(arc->point[1]),
-                       *af = SK.GetEntity(arc->point[2]);
-
-            ExprVector aos = (as->PointGetExprs()).Minus(ao->PointGetExprs()),
-                       aof = (af->PointGetExprs()).Minus(ao->PointGetExprs());
-            Expr *r = aof.Magnitude();
-
-            ExprVector n = arc->Normal()->NormalExprsN();
-            ExprVector u = aos.WithMagnitude(Expr::From(1.0));
-            ExprVector v = n.Cross(u);
-            // so in our new csys, we start at (1, 0, 0)
-            Expr *costheta = aof.Dot(u)->Div(r);
-            Expr *sintheta = aof.Dot(v)->Div(r);
-
-            double thetas, thetaf, dtheta;
-            arc->ArcGetAngles(&thetas, &thetaf, &dtheta);
-            Expr *theta;
-            if(dtheta < 3*PI/4) {
-                theta = costheta->ACos();
-            } else if(dtheta < 5*PI/4) {
-                // As the angle crosses pi, cos theta is not invertible;
-                // so use the sine to stop blowing up
-                theta = Expr::From(PI)->Minus(sintheta->ASin());
-            } else {
-                theta = (Expr::From(2*PI))->Minus(costheta->ACos());
-            }
+            Expr *arclen = ArcLengthExpr(sketch, arc);
 
             // And write the equation; r*theta = L
-            AddEq(l, (r->Times(theta))->Minus(ll), 0);
+            AddEq(l, arclen->Minus(ll), 0);
             return;
         }
 
         case Type::POINTS_COINCIDENT: {
-            EntityBase *a = SK.GetEntity(ptA);
-            EntityBase *b = SK.GetEntity(ptB);
+            EntityBase *a = sketch->GetEntity(ptA);
+            EntityBase *b = sketch->GetEntity(ptB);
             if(workplane == EntityBase::FREE_IN_3D) {
                 ExprVector pa = a->PointGetExprs();
                 ExprVector pb = b->PointGetExprs();
@@ -800,14 +712,14 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
 
         case Type::PT_IN_PLANE:
             // This one works the same, whether projected or not.
-            AddEq(l, PointPlaneDistance(
-                        SK.GetEntity(ptA)->PointGetExprs(), entityA), 0);
+            AddEq(l, PointPlaneDistance(sketch,
+                        sketch->GetEntity(ptA)->PointGetExprs(), entityA), 0);
             return;
 
         case Type::PT_ON_FACE: {
             // a plane, n dot (p - p0) = 0
-            ExprVector p = SK.GetEntity(ptA)->PointGetExprs();
-            EntityBase *f = SK.GetEntity(entityA);
+            ExprVector p = sketch->GetEntity(ptA)->PointGetExprs();
+            EntityBase *f = sketch->GetEntity(entityA);
             ExprVector p0 = f->FaceGetPointExprs();
             ExprVector n = f->FaceGetNormalExprs();
             AddEq(l, (p.Minus(p0)).Dot(n), 0);
@@ -815,10 +727,10 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
         }
 
         case Type::PT_ON_LINE: {
-            EntityBase *ln = SK.GetEntity(entityA);
-            EntityBase *a = SK.GetEntity(ln->point[0]);
-            EntityBase *b = SK.GetEntity(ln->point[1]);
-            EntityBase *p = SK.GetEntity(ptA);
+            EntityBase *ln = sketch->GetEntity(entityA);
+            EntityBase *a = sketch->GetEntity(ln->point[0]);
+            EntityBase *b = sketch->GetEntity(ln->point[1]);
+            EntityBase *p = sketch->GetEntity(ptA);
 
             ExprVector ep = p->PointGetExprsInWorkplane(workplane);
             ExprVector ea = a->PointGetExprsInWorkplane(workplane);
@@ -889,10 +801,10 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
 
         case Type::PT_ON_CIRCLE: {
             // This actually constrains the point to lie on the cylinder.
-            EntityBase *circle = SK.GetEntity(entityA);
-            ExprVector center = SK.GetEntity(circle->point[0])->PointGetExprs();
-            ExprVector pt     = SK.GetEntity(ptA)->PointGetExprs();
-            EntityBase *normal = SK.GetEntity(circle->normal);
+            EntityBase *circle = sketch->GetEntity(entityA);
+            ExprVector center = sketch->GetEntity(circle->point[0])->PointGetExprs();
+            ExprVector pt     = sketch->GetEntity(ptA)->PointGetExprs();
+            EntityBase *normal = sketch->GetEntity(circle->normal);
             ExprVector u = normal->NormalExprsU(),
                        v = normal->NormalExprsV();
 
@@ -907,23 +819,23 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
 
         case Type::AT_MIDPOINT:
             if(workplane == EntityBase::FREE_IN_3D) {
-                EntityBase *ln = SK.GetEntity(entityA);
-                ExprVector a = SK.GetEntity(ln->point[0])->PointGetExprs();
-                ExprVector b = SK.GetEntity(ln->point[1])->PointGetExprs();
+                EntityBase *ln = sketch->GetEntity(entityA);
+                ExprVector a = sketch->GetEntity(ln->point[0])->PointGetExprs();
+                ExprVector b = sketch->GetEntity(ln->point[1])->PointGetExprs();
                 ExprVector m = (a.Plus(b)).ScaledBy(Expr::From(0.5));
 
                 if(ptA.v) {
-                    ExprVector p = SK.GetEntity(ptA)->PointGetExprs();
+                    ExprVector p = sketch->GetEntity(ptA)->PointGetExprs();
                     AddEq(l, (m.x)->Minus(p.x), 0);
                     AddEq(l, (m.y)->Minus(p.y), 1);
                     AddEq(l, (m.z)->Minus(p.z), 2);
                 } else {
-                    AddEq(l, PointPlaneDistance(m, entityB), 0);
+                    AddEq(l, PointPlaneDistance(sketch, m, entityB), 0);
                 }
             } else {
-                EntityBase *ln = SK.GetEntity(entityA);
-                EntityBase *a = SK.GetEntity(ln->point[0]);
-                EntityBase *b = SK.GetEntity(ln->point[1]);
+                EntityBase *ln = sketch->GetEntity(entityA);
+                EntityBase *a = sketch->GetEntity(ln->point[0]);
+                EntityBase *b = sketch->GetEntity(ln->point[1]);
 
                 Expr *au, *av, *bu, *bv;
                 a->PointGetExprsInWorkplane(workplane, &au, &av);
@@ -932,30 +844,30 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
                 Expr *mv = Expr::From(0.5)->Times(av->Plus(bv));
 
                 if(ptA.v) {
-                    EntityBase *p = SK.GetEntity(ptA);
+                    EntityBase *p = sketch->GetEntity(ptA);
                     Expr *pu, *pv;
                     p->PointGetExprsInWorkplane(workplane, &pu, &pv);
                     AddEq(l, pu->Minus(mu), 0);
                     AddEq(l, pv->Minus(mv), 1);
                 } else {
-                    ExprVector m = PointInThreeSpace(workplane, mu, mv);
-                    AddEq(l, PointPlaneDistance(m, entityB), 0);
+                    ExprVector m = PointInThreeSpace(sketch, workplane, mu, mv);
+                    AddEq(l, PointPlaneDistance(sketch, m, entityB), 0);
                 }
             }
             return;
         
         case Type::SYMMETRIC:
             if(workplane == EntityBase::FREE_IN_3D) {
-                EntityBase *plane = SK.GetEntity(entityA);
-                EntityBase *ea = SK.GetEntity(ptA);
-                EntityBase *eb = SK.GetEntity(ptB);
+                EntityBase *plane = sketch->GetEntity(entityA);
+                EntityBase *ea = sketch->GetEntity(ptA);
+                EntityBase *eb = sketch->GetEntity(ptB);
                 ExprVector a = ea->PointGetExprs();
                 ExprVector b = eb->PointGetExprs();
 
                 // The midpoint of the line connecting the symmetric points
                 // lies on the plane of the symmetry.
                 ExprVector m = (a.Plus(b)).ScaledBy(Expr::From(0.5));
-                AddEq(l, PointPlaneDistance(m, plane->h), 0);
+                AddEq(l, PointPlaneDistance(sketch, m, plane->h), 0);
 
                 // And projected into the plane of symmetry, the points are
                 // coincident.
@@ -965,9 +877,9 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
                 AddEq(l, au->Minus(bu), 1);
                 AddEq(l, av->Minus(bv), 2);
             } else {
-                EntityBase *plane = SK.GetEntity(entityA);
-                EntityBase *a = SK.GetEntity(ptA);
-                EntityBase *b = SK.GetEntity(ptB);
+                EntityBase *plane = sketch->GetEntity(entityA);
+                EntityBase *a = sketch->GetEntity(ptA);
+                EntityBase *b = sketch->GetEntity(ptB);
 
                 Expr *au, *av, *bu, *bv;
                 a->PointGetExprsInWorkplane(workplane, &au, &av);
@@ -975,14 +887,14 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
                 Expr *mu = Expr::From(0.5)->Times(au->Plus(bu));
                 Expr *mv = Expr::From(0.5)->Times(av->Plus(bv));
 
-                ExprVector m = PointInThreeSpace(workplane, mu, mv);
-                AddEq(l, PointPlaneDistance(m, plane->h), 0);
+                ExprVector m = PointInThreeSpace(sketch, workplane, mu, mv);
+                AddEq(l, PointPlaneDistance(sketch, m, plane->h), 0);
 
                 // Construct a vector within the workplane that is normal
                 // to the symmetry pane's normal (i.e., that lies in the
                 // plane of symmetry). The line connecting the points is
                 // perpendicular to that constructed vector.
-                EntityBase *w = SK.GetEntity(workplane);
+                EntityBase *w = sketch->GetEntity(workplane);
                 ExprVector u = w->Normal()->NormalExprsU();
                 ExprVector v = w->Normal()->NormalExprsV();
 
@@ -1000,8 +912,8 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
             ssassert(workplane != Entity::FREE_IN_3D,
                      "Unexpected horizontal/vertical symmetric constraint in 3d");
 
-            EntityBase *a = SK.GetEntity(ptA);
-            EntityBase *b = SK.GetEntity(ptB);
+            EntityBase *a = sketch->GetEntity(ptA);
+            EntityBase *b = sketch->GetEntity(ptB);
 
             Expr *au, *av, *bu, *bv;
             a->PointGetExprsInWorkplane(workplane, &au, &av);
@@ -1018,16 +930,16 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
         }
 
         case Type::SYMMETRIC_LINE: {
-            EntityBase *pa = SK.GetEntity(ptA);
-            EntityBase *pb = SK.GetEntity(ptB);
+            EntityBase *pa = sketch->GetEntity(ptA);
+            EntityBase *pb = sketch->GetEntity(ptB);
 
             Expr *pau, *pav, *pbu, *pbv;
             pa->PointGetExprsInWorkplane(workplane, &pau, &pav);
             pb->PointGetExprsInWorkplane(workplane, &pbu, &pbv);
 
-            EntityBase *ln = SK.GetEntity(entityA);
-            EntityBase *la = SK.GetEntity(ln->point[0]);
-            EntityBase *lb = SK.GetEntity(ln->point[1]);
+            EntityBase *ln = sketch->GetEntity(entityA);
+            EntityBase *la = sketch->GetEntity(ln->point[0]);
+            EntityBase *lb = sketch->GetEntity(ln->point[1]);
             Expr *lau, *lav, *lbu, *lbv;
             la->PointGetExprsInWorkplane(workplane, &lau, &lav);
             lb->PointGetExprsInWorkplane(workplane, &lbu, &lbv);
@@ -1057,15 +969,15 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
 
             hEntity ha, hb;
             if(entityA.v) {
-                EntityBase *e = SK.GetEntity(entityA);
+                EntityBase *e = sketch->GetEntity(entityA);
                 ha = e->point[0];
                 hb = e->point[1];
             } else {
                 ha = ptA;
                 hb = ptB;
             }
-            EntityBase *a = SK.GetEntity(ha);
-            EntityBase *b = SK.GetEntity(hb);
+            EntityBase *a = sketch->GetEntity(ha);
+            EntityBase *b = sketch->GetEntity(hb);
 
             Expr *au, *av, *bu, *bv;
             a->PointGetExprsInWorkplane(workplane, &au, &av);
@@ -1076,8 +988,8 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
         }
 
         case Type::SAME_ORIENTATION: {
-            EntityBase *a = SK.GetEntity(entityA);
-            EntityBase *b = SK.GetEntity(entityB);
+            EntityBase *a = sketch->GetEntity(entityA);
+            EntityBase *b = sketch->GetEntity(entityB);
 
             ExprVector au = a->NormalExprsU(),
                        an = a->NormalExprsN();
@@ -1093,7 +1005,7 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
             Expr *d2 = au.Dot(bu);
             // Allow either orientation for the coordinate system, depending
             // on how it was drawn.
-            if(fabs(d1->Eval()) < fabs(d2->Eval())) {
+            if(fabs(sketch->Evaluate(d1)) < fabs(sketch->Evaluate(d2))) {
                 AddEq(l, d1, 3);
             } else {
                 AddEq(l, d2, 3);
@@ -1103,19 +1015,19 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
 
         case Type::PERPENDICULAR:
         case Type::ANGLE: {
-            EntityBase *a = SK.GetEntity(entityA);
-            EntityBase *b = SK.GetEntity(entityB);
+            EntityBase *a = sketch->GetEntity(entityA);
+            EntityBase *b = sketch->GetEntity(entityB);
             ExprVector ae = a->VectorGetExprs();
             ExprVector be = b->VectorGetExprs();
             if(other) ae = ae.ScaledBy(Expr::From(-1));
-            Expr *c = DirectionCosine(workplane, ae, be);
+            Expr *c = DirectionCosine(sketch, workplane, ae, be);
 
             if(type == Type::ANGLE) {
                 // The direction cosine is equal to the cosine of the
                 // specified angle
                 Expr *rads = exA->Times(Expr::From(PI/180)),
                      *rc   = rads->Cos();
-                double arc = fabs(rc->Eval());
+                double arc = fabs(sketch->Evaluate(rc));
                 // avoid false detection of inconsistent systems by gaining
                 // up as the difference in dot products gets small at small
                 // angles; doubles still have plenty of precision, only
@@ -1131,10 +1043,10 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
         }
 
         case Type::EQUAL_ANGLE: {
-            EntityBase *a = SK.GetEntity(entityA);
-            EntityBase *b = SK.GetEntity(entityB);
-            EntityBase *c = SK.GetEntity(entityC);
-            EntityBase *d = SK.GetEntity(entityD);
+            EntityBase *a = sketch->GetEntity(entityA);
+            EntityBase *b = sketch->GetEntity(entityB);
+            EntityBase *c = sketch->GetEntity(entityC);
+            EntityBase *d = sketch->GetEntity(entityD);
             ExprVector ae = a->VectorGetExprs();
             ExprVector be = b->VectorGetExprs();
             ExprVector ce = c->VectorGetExprs();
@@ -1142,20 +1054,20 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
 
             if(other) ae = ae.ScaledBy(Expr::From(-1));
 
-            Expr *cab = DirectionCosine(workplane, ae, be);
-            Expr *ccd = DirectionCosine(workplane, ce, de);
+            Expr *cab = DirectionCosine(sketch, workplane, ae, be);
+            Expr *ccd = DirectionCosine(sketch, workplane, ce, de);
 
             AddEq(l, cab->Minus(ccd), 0);
             return;
         }
 
         case Type::ARC_LINE_TANGENT: {
-            EntityBase *arc  = SK.GetEntity(entityA);
-            EntityBase *line = SK.GetEntity(entityB);
+            EntityBase *arc  = sketch->GetEntity(entityA);
+            EntityBase *line = sketch->GetEntity(entityB);
 
-            ExprVector ac = SK.GetEntity(arc->point[0])->PointGetExprs();
+            ExprVector ac = sketch->GetEntity(arc->point[0])->PointGetExprs();
             ExprVector ap =
-                SK.GetEntity(arc->point[other ? 2 : 1])->PointGetExprs();
+                sketch->GetEntity(arc->point[other ? 2 : 1])->PointGetExprs();
 
             ExprVector ld = line->VectorGetExprs();
 
@@ -1164,9 +1076,40 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
             return;
         }
 
+        case Type::CIRCLE_LINE_TANGENT: {
+            // In a plane a line is tangent to a circle when its distance from the
+            // center equals the radius.
+            //
+            // In 3d (when the two are not in a plane) constraining the center-line distance equal
+            // to the radius is not tangency. The ARC_LINE_TANGENT suffers from a similar problem.
+            // Do we care?
+            //
+            // We use a a signed-distance residual with the side chosen from
+            // the initial geometry. This is because in a workplane PointLineDistance()
+            // returns a signed projection (proj/m, no magnitude taken), so just
+            // writing `d - r = 0` would let the solver satisfy it by driving the
+            // radius negative to match the sign of `d` e.g. it can settle
+            // at `r = -1.5` with the center 1.5 from the line.
+            //
+            // The signed distance solves the above problem and also avoids an
+            // unsolvable constraint when the line goes though the center before the
+            // constraint is added. It also prevents an unconstrained radius from
+            // being pushed to/through zero to satisfy the constraint.
+            //
+            // Note the 3D branch of PointLineDistance() DOES take a
+            // magnitude, so the sign only bites in a workplane -- which is
+            // where sketches live.
+            EntityBase *circle = sketch->GetEntity(entityA);
+            Expr *d = PointLineDistance(sketch, workplane, circle->point[0], entityB);
+            Expr *r = circle->CircleGetRadiusExpr();
+            double side = sketch->Evaluate(d) < 0.0 ? -1.0 : 1.0;
+            AddEq(l, d->Times(Expr::From(side))->Minus(r), 0);
+            return;
+        }
+
         case Type::CUBIC_LINE_TANGENT: {
-            EntityBase *cubic = SK.GetEntity(entityA);
-            EntityBase *line  = SK.GetEntity(entityB);
+            EntityBase *cubic = sketch->GetEntity(entityA);
+            EntityBase *line  = sketch->GetEntity(entityB);
 
             ExprVector a;
             if(other) {
@@ -1181,7 +1124,7 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
                 ExprVector eq = VectorsParallel3d(a, b, valP);
                 AddEq(l, eq);
             } else {
-                EntityBase *w = SK.GetEntity(workplane);
+                EntityBase *w = sketch->GetEntity(workplane);
                 ExprVector wn = w->Normal()->NormalExprsN();
                 AddEq(l, (a.Cross(b)).Dot(wn), 0);
             }
@@ -1193,14 +1136,14 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
             int i;
             ExprVector dir[2];
             for(i = 0; i < 2; i++) {
-                EntityBase *e = SK.GetEntity((i == 0) ? entityA : entityB);
+                EntityBase *e = sketch->GetEntity((i == 0) ? entityA : entityB);
                 bool oth = (i == 0) ? other : other2;
 
                 if(e->type == Entity::Type::ARC_OF_CIRCLE) {
                     ExprVector center, endpoint;
-                    center = SK.GetEntity(e->point[0])->PointGetExprs();
+                    center = sketch->GetEntity(e->point[0])->PointGetExprs();
                     endpoint =
-                        SK.GetEntity(e->point[oth ? 2 : 1])->PointGetExprs();
+                        sketch->GetEntity(e->point[oth ? 2 : 1])->PointGetExprs();
                     dir[i] = endpoint.Minus(center);
                     // We're using the vector from the center of the arc to
                     // an endpoint; so that's normal to the tangent, not
@@ -1217,7 +1160,7 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
                 }
             }
             if(parallel) {
-                EntityBase *w = SK.GetEntity(workplane);
+                EntityBase *w = sketch->GetEntity(workplane);
                 ExprVector wn = w->Normal()->NormalExprsN();
                 AddEq(l, ((dir[0]).Cross(dir[1])).Dot(wn), 0);
             } else {
@@ -1244,23 +1187,25 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
             //   T = dP/dtheta = n x (E - C)   (forward/CCW tangent)
             //   S = d2P/dtheta2 = C - E       (toward the center)
             // which gives (T x S).n / |T|^3 = +-1/r with the geometric sign.
-            // Orient each side's T into a consistent flow (negate the start
-            // role, cubic and arc alike); S is even under reversal, not negated.
+            // Orient each side's T into the curve's forward direction (the
+            // cubic's start accessor points backward, so it is negated; an
+            // arc's T is forward at both ends); S is even under reversal.
             EntityBase *w = SK.GetEntity(workplane);
             ExprVector n = w->Normal()->NormalExprsN();
             auto sideTS = [&](EntityBase *e, bool fin, ExprVector *T, ExprVector *S){
                 if(e->type == EntityBase::Type::ARC_OF_CIRCLE) {
                     ExprVector C = SK.GetEntity(e->point[0])->PointGetExprs();
                     ExprVector E = SK.GetEntity(e->point[fin ? 2 : 1])->PointGetExprs();
-                    ExprVector Tv = n.Cross(E.Minus(C));
-                    if(!fin) Tv = Tv.ScaledBy(Expr::From(-1.0));
-                    *T = Tv;
+                    // [HobbyCAD] An arc runs counterclockwise from point[1]
+                    // to point[2], so n x (E - C) is already its forward
+                    // tangent at either end; only the cubic's start
+                    // accessor points backward. Negating it at the start
+                    // reversed the arc, so a curve joined to an arc's start
+                    // took the opposite curvature: an S-bend, not a blend.
+                    *T = n.Cross(E.Minus(C));
                     *S = C.Minus(E);
                 } else {
-                    *T = fin ? e->CubicGetFinishTangentExprs()
-                             : e->CubicGetStartTangentExprs().ScaledBy(Expr::From(-1.0));
-                    *S = fin ? e->CubicGetFinishSecondDerivExprs()
-                             : e->CubicGetStartSecondDerivExprs();
+                    CubicEndDerivatives(e, fin, T, S);
                 }
             };
             EntityBase *ea = SK.GetEntity(entityA), *eb = SK.GetEntity(entityB);
@@ -1271,7 +1216,19 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
             Expr *kb = (Tb.Cross(Sb)).Dot(n);
             Expr *ma3 = Ta.Dot(Ta)->Times(Ta.Magnitude());   // |Ta|^3
             Expr *mb3 = Tb.Dot(Tb)->Times(Tb.Magnitude());   // |Tb|^3
-            AddEq(l, ka->Times(mb3)->Minus(kb->Times(ma3)), 0);
+            // [HobbyCAD] Cross-multiplied, the residual is a fifth power of
+            // length: about 5e12 on a 100 mm curve, so it could not converge
+            // to an absolute tolerance and, from about 1 m, every Newton step
+            // looked like a runaway. Divide by |Ta|^3 |Tb|^3 taken at the
+            // current geometry. That is a constant, so the equation stays free
+            // of division by its unknowns, and the residual becomes a
+            // difference of curvatures (1/length) whatever the sketch's size.
+            Expr *g2 = ka->Times(mb3)->Minus(kb->Times(ma3));
+            const double norm = sketch->Evaluate(ma3) * sketch->Evaluate(mb3);
+            if(norm > 0.0 && std::isfinite(norm)) {
+                g2 = g2->Div(Expr::From(norm));
+            }
+            AddEq(l, g2, 0);
             return;
         }
 
@@ -1282,10 +1239,8 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
             // derivative. valA is signed curvature (1/length), well defined even
             // for a near-straight end (k ~ 0) where a radius dimension blows up.
             EntityBase *c = SK.GetEntity(entityA);
-            ExprVector T = other ? c->CubicGetFinishTangentExprs()
-                                 : c->CubicGetStartTangentExprs().ScaledBy(Expr::From(-1.0));
-            ExprVector S = other ? c->CubicGetFinishSecondDerivExprs()
-                                 : c->CubicGetStartSecondDerivExprs();
+            ExprVector T, S;
+            CubicEndDerivatives(c, other, &T, &S);
             EntityBase *w = SK.GetEntity(workplane);
             ExprVector n = w->Normal()->NormalExprsN();
             Expr *k = ((T.Cross(S)).Dot(n))->Div(T.Dot(T)->Times(T.Magnitude()));
@@ -1435,7 +1390,7 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
         }
 
         case Type::PARALLEL: {
-            EntityBase *ea = SK.GetEntity(entityA), *eb = SK.GetEntity(entityB);
+            EntityBase *ea = sketch->GetEntity(entityA), *eb = sketch->GetEntity(entityB);
             ExprVector a = ea->VectorGetExprsInWorkplane(workplane);
             ExprVector b = eb->VectorGetExprsInWorkplane(workplane);
 
@@ -1458,7 +1413,7 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
         }
 
         case Type::WHERE_DRAGGED: {
-            EntityBase *ep = SK.GetEntity(ptA);
+            EntityBase *ep = sketch->GetEntity(ptA);
             if(workplane == EntityBase::FREE_IN_3D) {
                 ExprVector ev = ep->PointGetExprs();
                 Vector v = ep->PointGetNum();
@@ -1469,13 +1424,17 @@ void ConstraintBase::GenerateEquations(IdList<Equation,hEquation> *l,
             } else {
                 Expr *u, *v;
                 ep->PointGetExprsInWorkplane(workplane, &u, &v);
-                AddEq(l, u->Minus(Expr::From(u->Eval())), 0);
-                AddEq(l, v->Minus(Expr::From(v->Eval())), 1);
+                AddEq(l, u->Minus(Expr::From(sketch->Evaluate(u))), 0);
+                AddEq(l, v->Minus(Expr::From(sketch->Evaluate(v))), 1);
             }
             return;
         }
 
         case Type::COMMENT:
+            return;
+
+        case Type::RELATION:
+            // Handled above
             return;
     }
     ssassert(false, "Unexpected constraint ID");

@@ -9,8 +9,10 @@
 
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "dsc.h"
 #include "param.h"
@@ -18,6 +20,8 @@
 namespace SolveSpace {
 
 using SubstitutionMap = std::unordered_map<hParam, Param *, HandleHasher<hParam>>;
+// The named parameters that an expression may use, by name.
+using ParamNames = std::map<std::string, hParam>;
 
 class Expr {
 public:
@@ -31,7 +35,6 @@ public:
 
         // Operands
         CONSTANT       = 20,
-        VARIABLE       = 21,
 
         // Binary ops
         PLUS           = 100,
@@ -46,6 +49,8 @@ public:
         COS            = 108,
         ASIN           = 109,
         ACOS           = 110,
+        // [HobbyCAD] Binary: atan2(a, b), with a the y and b the x.
+        ATAN2          = 111,
     };
 
     Op      op;
@@ -76,6 +81,8 @@ public:
     inline Expr *Cos   () { return AnyOp(Op::COS,    NULL); }
     inline Expr *ASin  () { return AnyOp(Op::ASIN,   NULL); }
     inline Expr *ACos  () { return AnyOp(Op::ACOS,   NULL); }
+    // [HobbyCAD] atan2(this, x): the angle of (x, this), in (-pi, pi].
+    inline Expr *Atan2 (Expr *x_) { return AnyOp(Op::ATAN2, x_); }
 
     Expr *PartialWrt(hParam p) const;
     double Eval() const;
@@ -107,8 +114,18 @@ public:
                                        ParamList *thenTry,
                                        bool foldConstants = false) const;
 
-    static Expr *Parse(const std::string &input, std::string *error);
-    static Expr *From(const std::string &input, bool popUpError);
+    // When names is given, any name in it is parsed as that parameter, and
+    // namesUsed (if given) is set to how many times a name was used.
+    static Expr *Parse(const std::string &input, std::string *error,
+                       const ParamNames *names = NULL, int *namesUsed = NULL);
+    static Expr *From(const std::string &input, bool popUpError,
+                      const ParamNames *names = NULL, int *namesUsed = NULL);
+    // True for the names of the functions and constants known to the parser
+    static bool IsReservedName(const std::string &name);
+    // The names in input, read the way the parser reads them, that are neither
+    // in names nor reserved; each once, in the order they first appear.
+    static std::vector<std::string> FindUndefinedNames(const std::string &input,
+                                                       const ParamNames *names);
 };
 
 class ExprVector {

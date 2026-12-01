@@ -16,11 +16,15 @@ endif()
 set(testsuite_SOURCES
     harness.cpp
     analysis/contour_area/test.cpp
+    core/curvature/test.cpp
+    core/raycast/test.cpp
     core/expr/test.cpp
     core/locale/test.cpp
     core/path/test.cpp
     core/prune/test.cpp
+    core/sketch/test.cpp
     core/solver/test.cpp
+    core/variables/test.cpp
     constraint/points_coincident/test.cpp
     constraint/pt_pt_distance/test.cpp
     constraint/pt_plane_distance/test.cpp
@@ -51,6 +55,8 @@ set(testsuite_SOURCES
     constraint/parallel/test.cpp
     constraint/perpendicular/test.cpp
     constraint/arc_line_tangent/test.cpp
+    constraint/circle_line_tangent_3_3hc/test.cpp
+    constraint/curvature_dimension/test.cpp
     constraint/cubic_line_tangent/test.cpp
     constraint/curve_curve_tangent/test.cpp
     constraint/equal_radius/test.cpp
@@ -67,8 +73,13 @@ set(testsuite_SOURCES
     request/ttf_text/test.cpp
     request/workplane/test.cpp
     group/boolean_coplanar_union/test.cpp
+    group/boolean_face_split_at_vertex/test.cpp
     group/boolean_knife_edge/test.cpp
+    group/boolean_near_tangent_cylinders/test.cpp
     group/boolean_tangent_crossing/test.cpp
+    group/boolean_coincident_fillet/test.cpp
+    group/boolean_tangent_edge_split/test.cpp
+    group/boolean_tangent_fillets_meet/test.cpp
     group/boolean_tangent_edge/test.cpp
     group/boolean_tangent_fillet/test.cpp
     group/boolean_tangent_spline/test.cpp

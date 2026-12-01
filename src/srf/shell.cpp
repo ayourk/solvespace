@@ -159,8 +159,9 @@ bool SShell::CheckNormalAxisRelationship(SBezierLoopSet *sbls, Vector pt, Vector
 
 // sketch must not contain the axis of revolution as a non-construction line for helix
 void SShell::MakeFromHelicalRevolutionOf(SBezierLoopSet *sbls, Vector pt, Vector axis,
-                                         RgbaColor color, Group *group, double angles,
-                                         double anglef, double dists, double distf) {
+                                         RgbaColor color, Sketch *sketch, Group *group,
+                                         double angles, double anglef, double dists,
+                                         double distf) {
     int i0 = surface.n; // number of pre-existing surfaces
     SBezierLoop *sbl;
     // for testing - hard code the axial distance, and number of sections.
@@ -239,7 +240,7 @@ void SShell::MakeFromHelicalRevolutionOf(SBezierLoopSet *sbls, Vector pt, Vector
                         hEntity he;
                         he.v          = sb->entity;
                         hEntity hface = group->Remap(he, Group::REMAP_LINE_TO_FACE);
-                        if(SK.entity.FindByIdNoOops(hface) != NULL) {
+                        if(sketch->entity.FindByIdNoOops(hface) != NULL) {
                             ss.face = hface.v;
                         }
                     }
@@ -330,8 +331,11 @@ void SShell::MakeFromHelicalRevolutionOf(SBezierLoopSet *sbls, Vector pt, Vector
 
                     sc         = {};
                     sc.isExact = true;
-                    sc.exact   = SBezier::From(ss->ctrl[0][0], ss->ctrl[0][1], ss->ctrl[0][2]);
-                    sc.exact.weight[1] = ss->weight[0][1];
+                    sc.exact.deg = ss->degn;
+                    for(int k = 0; k <= ss->degn; k++) {
+                        sc.exact.ctrl[k] = ss->ctrl[0][k];
+                        sc.exact.weight[k] = ss->weight[0][k];
+                    }
                     double max_dt = 0.5;
                     if (sc.exact.deg > 1) max_dt = 0.125;
                     (sc.exact).MakePwlInto(&(sc.pts), 0.0, max_dt);
@@ -359,7 +363,7 @@ void SShell::MakeFromHelicalRevolutionOf(SBezierLoopSet *sbls, Vector pt, Vector
 }
 
 void SShell::MakeFromRevolutionOf(SBezierLoopSet *sbls, Vector pt, Vector axis, RgbaColor color,
-                                  Group *group) {
+                                  Sketch *sketch, Group *group) {
     int i0 = surface.n; // number of pre-existing surfaces
     SBezierLoop *sbl;
 
@@ -391,7 +395,7 @@ void SShell::MakeFromRevolutionOf(SBezierLoopSet *sbls, Vector pt, Vector axis, 
                         hEntity he;
                         he.v = sb->entity;
                         hEntity hface = group->Remap(he, Group::REMAP_LINE_TO_FACE);
-                        if(SK.entity.FindByIdNoOops(hface) != NULL) {
+                        if(sketch->entity.FindByIdNoOops(hface) != NULL) {
                             ss.face = hface.v;
                         }
                     }

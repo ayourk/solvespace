@@ -245,6 +245,9 @@ void TextWindow::Init() {
             window->onMouseEvent = [this](Platform::MouseEvent event) {
                 using Platform::MouseEvent;
 
+                // See Paint().
+                if(window == NULL) return false;
+
                 if(event.type == MouseEvent::Type::PRESS ||
                    event.type == MouseEvent::Type::DBL_PRESS ||
                    event.type == MouseEvent::Type::MOTION) {
@@ -273,6 +276,10 @@ void TextWindow::Init() {
             };
             window->onKeyboardEvent = SS.GW.window->onKeyboardEvent;
             window->onRender = std::bind(&TextWindow::Paint, this);
+            window->onContextLost = std::bind(&TextWindow::ContextLost, this);
+            // Only Qt lets the user move the docked window with the toolkit's own controls
+            // (dragging), so it is the only platform that calls this, to update the menu.
+            window->onDockSideChanged = std::bind(&GraphicsWindow::EnsureValidActives, &SS.GW);
             window->onEditingDone = std::bind(&TextWindow::EditControlDone, this, _1);
             window->onScrollbarAdjusted = std::bind(&TextWindow::ScrollbarEvent, this, _1);
             window->SetMinContentSize(370, 370);
@@ -355,10 +362,12 @@ void TextWindow::ClearScreen() {
             meta[i][j].fg = 'd';
             meta[i][j].bg = 'd';
             meta[i][j].link = NOT_A_LINK;
+            meta[i][j].tooltip = -1;
         }
         top[i] = i*2;
     }
     rows = 0;
+    tooltips.clear();
 }
 
 // This message was added when someone had too many fonts for the text window
@@ -388,6 +397,7 @@ void TextWindow::Printf(bool halfLine, const char *fmt, ...) {
     for(c = 0; c < MAX_COLS; c++) {
         text[r][c] = ' ';
         meta[r][c].link = NOT_A_LINK;
+        meta[r][c].tooltip = -1;
     }
 
     char fg = 'd';
@@ -396,6 +406,7 @@ void TextWindow::Printf(bool halfLine, const char *fmt, ...) {
     int link = NOT_A_LINK;
     uint32_t data = 0;
     LinkFunction *f = NULL, *h = NULL;
+    int tooltip = -1;
 
     c = 0;
     while(*fmt) {
@@ -458,6 +469,7 @@ void TextWindow::Printf(bool halfLine, const char *fmt, ...) {
                     data = 0;
                     f = NULL;
                     h = NULL;
+                    tooltip = -1;
                     break;
 
                 case 'F':
@@ -501,6 +513,15 @@ void TextWindow::Printf(bool halfLine, const char *fmt, ...) {
                     data = (uint32_t)v;
                     break;
                 }
+                case 'T': {
+                    // Tooltip for the following text, up to %E; none if empty
+                    char *s = va_arg(vl, char *);
+                    if(strlen(s) > 0) {
+                        tooltip = (int)tooltips.size();
+                        tooltips.push_back(s);
+                    }
+                    break;
+                }
                 case '%':
                     strcpy(buf, "%");
                     break;
@@ -522,6 +543,7 @@ void TextWindow::Printf(bool halfLine, const char *fmt, ...) {
                 meta[r][c].data = data;
                 meta[r][c].f = f;
                 meta[r][c].h = h;
+                meta[r][c].tooltip = tooltip;
                 c++;
             }
         }
@@ -982,8 +1004,20 @@ bool TextWindow::DrawOrHitTestColorPicker(UiCanvas *uiCanvas, DrawOrHitHow how, 
     return true;
 }
 
+void TextWindow::ContextLost() {
+    canvas = NULL;
+}
+
 void TextWindow::Paint() {
-    if (!canvas) return;
+    // When the program exits, window is released before a docked text window's
+    // widget is destroyed with the main window, which can still send it events.
+    if(window == NULL) return;
+
+    // The renderer is dropped when the GL context is lost; make a new one.
+    if(!canvas) {
+        canvas = CreateRenderer();
+    }
+    if(!canvas) return;
 
     double width, height;
     window->GetContentSize(&width, &height);
@@ -1187,6 +1221,26 @@ void TextWindow::MouseEvent(bool leftClick, bool leftDown, double x, double y) {
         }
     }
 
+    // Show the tooltip of the text under the mouse, if it has one, unless
+    // an icon's tooltip is showing.
+    int tooltip = -1;
+    if(r >= 0 && c >= 0 && r < rows && c < MAX_COLS) {
+        tooltip = meta[r][c].tooltip;
+    }
+    if(tooltip != shownTooltip && hoveredButton == NULL) {
+        if(tooltip >= 0) {
+            int start = c, end = c;
+            while(start > 0 && meta[r][start - 1].tooltip == tooltip) start--;
+            while(end + 1 < MAX_COLS && meta[r][end + 1].tooltip == tooltip) end++;
+            window->SetTooltip(tooltips[tooltip],
+                               LEFT_MARGIN + start*CHAR_WIDTH_, (top[r] - scrollPos)*hh,
+                               (end - start + 1)*CHAR_WIDTH_, LINE_HEIGHT);
+        } else {
+            window->SetTooltip("", 0, 0, 0, 0);
+        }
+        shownTooltip = tooltip;
+    }
+
     if((!ps.Equals(&(SS.GW.hover))) ||
         prevHoveredRow != hoveredRow ||
         prevHoveredCol != hoveredCol)
@@ -1197,6 +1251,10 @@ void TextWindow::MouseEvent(bool leftClick, bool leftDown, double x, double y) {
 }
 
 void TextWindow::MouseLeave() {
+    if(shownTooltip >= 0) {
+        window->SetTooltip("", 0, 0, 0, 0);
+        shownTooltip = -1;
+    }
     hoveredButton = NULL;
     hoveredRow = 0;
     hoveredCol = 0;
@@ -1204,6 +1262,9 @@ void TextWindow::MouseLeave() {
 }
 
 void TextWindow::ScrollbarEvent(double newPos) {
+    // See Paint().
+    if(window == NULL) return;
+
     if(window->IsEditorVisible()) {
         // An edit field is active. Do not move the scrollbar.
         return;

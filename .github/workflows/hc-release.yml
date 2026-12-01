@@ -32,7 +32,9 @@
 #   slvs-python-<pyversion>.zip               the Python binding: every wheel and
 #                                             the sdist, under their own names,
 #                                             in one archive; never PyPI (the
-#                                             version is a local label, 3.3+hc)
+#                                             version is a local label, 3.3+hc);
+#                                             the macOS wheels are built on the
+#                                             Mac mini too
 #   SHA256SUMS
 #
 # Public repository with self-hosted runners: never add a pull_request
@@ -302,14 +304,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os_arch: [windows-x86, windows-x64, windows-arm64, macos-x86_64, macos-arm64, linux-x86_64, linux-aarch64]
+        # macOS has a job of its own on the Mac mini: python-wheel-macos.
+        os_arch: [windows-x86, windows-x64, windows-arm64, linux-x86_64, linux-aarch64]
         python: ["38", "39", "310", "311", "312", "313", "314"]
         include:
           - {os_arch: windows-x86,   os: windows-2022,     platform: windows, cibw_arch: x86,     generator_platform: Win32}
           - {os_arch: windows-x64,   os: windows-2022,     platform: windows, cibw_arch: AMD64,   generator_platform: x64}
           - {os_arch: windows-arm64, os: [self-hosted, Windows, ARM64], platform: windows, cibw_arch: ARM64, generator_platform: ARM64}
-          - {os_arch: macos-x86_64,  os: macos-latest,     platform: macos,   cibw_arch: x86_64}
-          - {os_arch: macos-arm64,   os: macos-latest,     platform: macos,   cibw_arch: arm64}
           - {os_arch: linux-x86_64,  os: ubuntu-22.04,     platform: linux,   cibw_arch: x86_64}
           - {os_arch: linux-aarch64, os: ubuntu-22.04-arm, platform: linux,   cibw_arch: aarch64}
         exclude:
@@ -325,7 +326,6 @@ jobs:
         CMAKE_GENERATOR="Visual Studio 17 2022"
         CMAKE_GENERATOR_PLATFORM="${{ matrix.generator_platform }}"
       CIBW_ENVIRONMENT_PASS_WINDOWS: "CMAKE_GENERATOR CMAKE_GENERATOR_PLATFORM"
-      CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=10.12
     steps:
       - uses: actions/checkout@v6
       - name: Bundled libraries
@@ -359,10 +359,62 @@ jobs:
           name: hc-python-${{ matrix.os_arch }}-cp${{ matrix.python }}
           path: wheelhouse/*.whl
 
+  # The macOS wheels, on the Mac mini: every Python of one architecture in
+  # one job (cibuildwheel builds them in turn), one architecture at a time.
+  # On GitHub's hosted Macs this was fourteen jobs at once; short of arm64
+  # capacity, GitHub never took twelve of them, and the run published
+  # nothing. The arm64 wheels are cross-compiled, as cibuildwheel does on
+  # any Mac. Its CPythons must already be installed, by
+  # .github/scripts/hc/install-macos-pythons.sh: on a CI runner cibuildwheel
+  # would install missing ones itself, with sudo and python.org's default
+  # choices, which link python3 into /usr/local/bin over Homebrew's. The
+  # first step fails instead of letting that happen.
+  python-wheel-macos:
+    name: Python macos-${{ matrix.arch }}
+    needs: stamp
+    if: needs.stamp.outputs.build == 'true'
+    runs-on: [self-hosted, macOS, X64]
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        arch: [x86_64, arm64]
+    env:
+      CIBW_BUILD: "cp38-* cp39-* cp310-* cp311-* cp312-* cp313-* cp314-*"
+      CIBW_PLATFORM: macos
+      CIBW_ARCHS: ${{ matrix.arch }}
+      CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=10.12
+    steps:
+      - uses: actions/checkout@v6
+      - name: CPythons installed
+        run: /bin/bash .github/scripts/hc/install-macos-pythons.sh --check
+      - name: Bundled libraries
+        uses: ./.github/actions/hc-submodules
+        with:
+          modules: extlib/mimalloc extlib/eigen
+      - name: Set version
+        shell: bash
+        run: sed -i.bak "s/^version = .*/version = \"${{ needs.stamp.outputs.pyversion }}\"/" pyproject.toml && rm pyproject.toml.bak
+      # cibuildwheel runs from a venv of the Mac's own python3; the
+      # cibuildwheel action would first install another Python through
+      # actions/setup-python. Same cibuildwheel, same CIBW_* settings.
+      - name: Build wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          py=$(command -v python3 || echo /usr/local/bin/python3)
+          "$py" -m venv "$RUNNER_TEMP/cibw"
+          "$RUNNER_TEMP/cibw/bin/python" -m pip install --disable-pip-version-check cibuildwheel==3.4.0
+          "$RUNNER_TEMP/cibw/bin/cibuildwheel" --output-dir wheelhouse
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hc-python-macos-${{ matrix.arch }}
+          path: wheelhouse/*.whl
+
   # ---- publish ----------------------------------------------------------------
   publish:
     name: Publish
-    needs: [stamp, source, macos, windows, appimage, flatpak, python-sdist, python-wheel]
+    needs: [stamp, source, macos, windows, appimage, flatpak, python-sdist, python-wheel, python-wheel-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
